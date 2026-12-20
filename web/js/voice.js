@@ -609,19 +609,45 @@ export class VoiceClient {
   }
 
   /**
-   * 生成一段 1 秒、8kHz 单声道 8bit 的「绝对静音」WAV（data URL）
+   * 检测当前平台 <audio>.volume 是否可写
    * ------------------------------------------------------------
-   * 为什么必须是纯 0 值静音，而不是 ±1 的「几乎无声」波形：
-   *   iOS Safari 把 <audio>.volume 视为**只读**（设置无效），
-   *   任何非零振幅的波形都会按 100% 音量播放出来。
-   *   之前用的 ±1/128 正弦在 iOS 上就是持续 440Hz 的「滴滴」声，
-   *   而鸿蒙/Chromium 尊重 volume=0.05 所以听不到 —— 这正是
-   *   「iOS 有滴滴声、鸿蒙正常」的原因。
+   * iOS Safari 的 HTMLMediaElement.volume 是**只读**的：
+   *   赋 0.5 之后读回来仍是 1，实际播放也按 100% 音量。
+   * 而 Chromium（含鸿蒙浏览器 / 微信 X5）会尊重 volume 设置。
    *
-   * 8bit 无符号 PCM 的静音值是 128，整段填 128 即完全无声，
-   * 但音频输出流仍然存在，系统照常把页面视为「正在播放音频」。
+   * 这个差异决定了保活音轨必须用哪种波形：
+   *   · volume 可写 → 用微幅 ±1 波形 + volume 0.05：
+   *       波形非全零，Chromium 才认为「正在播放音频」而不会冻结页面；
+   *       音量极低，人耳听不到。若用全静音，Chromium 会把它优化掉，
+   *       切后台后页面被回收（鸿蒙浏览器就是这样失去后台保活的）。
+   *   · volume 不可写（iOS）→ 用全静音波形（全 128）：
+   *       不依赖 volume，任何播放音量下都绝对无声，
+   *       否则微幅波形会被 iOS 按 100% 播成持续的「滴滴」声。
    */
-  buildSilentWavDataUrl() {
+  isVolumeWritable() {
+    try {
+      // iOS/iPadOS 显式判死：即使某些版本让 volume「看起来能赋值」，
+      // 实际播放也按 100% 处理，必须走绝对静音波形
+      const ua = navigator.userAgent || '';
+      const isIOS =
+        /iPhone|iPad|iPod/i.test(ua) ||
+        // iPadOS 13+ 桌面模式 UA 伪装成 Mac，靠触摸点数区分
+        (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+      if (isIOS) return false;
+
+      const probe = new Audio();
+      probe.volume = 0.5;
+      return Math.abs(probe.volume - 0.5) < 0.01;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 生成一段 1 秒、8kHz 单声道 8bit 的保活 WAV（data URL）
+   * @param {number} amplitude 0 = 绝对静音（全 128）；1 = 微幅 ±1 正弦（约 -42dB）
+   */
+  buildSilentWavDataUrl(amplitude = 0) {
     const sampleRate = 8000;
     const seconds = 1;
     const dataLength = sampleRate * seconds;
@@ -644,8 +670,14 @@ export class VoiceClient {
     writeStr(36, 'data');
     view.setUint32(40, dataLength, true);
     for (let i = 0; i < dataLength; i++) {
-      // 8bit 无符号：128 就是绝对静音，全部填 128，任何音量下都没有声音
-      view.setUint8(44 + i, 128);
+      if (amplitude > 0) {
+        // 8bit 无符号：128 为静音基准，±1 的微弱正弦
+        const sample = 128 + Math.round(Math.sin((i * 440 * 2 * Math.PI) / sampleRate));
+        view.setUint8(44 + i, Math.max(0, Math.min(255, sample)));
+      } else {
+        // 8bit 无符号：128 就是绝对静音，全部填 128，任何音量下都没有声音
+        view.setUint8(44 + i, 128);
+      }
     }
     const bytes = new Uint8Array(buffer);
     let binary = '';
@@ -671,13 +703,20 @@ export class VoiceClient {
       return;
     }
     try {
-      if (!this.silentUrl) this.silentUrl = this.buildSilentWavDataUrl();
+      /**
+       * 按平台能力选波形与音量（两者必须配套）：
+       *   volume 可写（鸿蒙 / 安卓 Chrome / 桌面）→ ±1 波形 + volume 0.05
+       *     （全静音会被 Chromium 视作无有效音频而优化掉，切后台被回收）；
+       *   volume 只读（iOS Safari）→ 全静音波形（不依赖 volume，绝对无声）。
+       */
+      const volumeWritable = this.isVolumeWritable();
+      const amplitude = volumeWritable ? 1 : 0;
+      // 每次新建都按当前平台能力生成，不跨次缓存，避免 amplitude 与平台判断不一致
+      this.silentUrl = this.buildSilentWavDataUrl(amplitude);
       const audio = new Audio(this.silentUrl);
       audio.loop = true;
       audio.preload = 'auto';
-      // 静音 WAV 本身已完全无声；volume=0 是给尊重它的浏览器再加一层保险
-      // （iOS Safari 的 audio.volume 只读，设置无效，所以音频数据必须是真静音）
-      audio.volume = 0;
+      audio.volume = volumeWritable ? 0.05 : 0;
       audio.setAttribute('playsinline', '');
       audio.setAttribute('webkit-playsinline', '');
       audio.style.cssText =

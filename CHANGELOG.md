@@ -2,6 +2,48 @@
 
 > 所有时间均为北京时间（UTC+8）。
 
+## 2026-12-20
+
+### ★ 彻底转向纯 Web 临时聊天室（推翻 Flutter 多端路线）
+
+**决策**：Flutter 客户端与多平台安装包维护成本过高、后台保活/推送在
+鸿蒙等系统受限。整体重做为纯 Web：
+Flutter 客户端、旧 Fastify 服务、MySQL、APK 安装包等全部删除，
+只保留 Nginx + 单进程 Node 服务 + 静态页面。
+
+**新架构**
+- `web/`：零构建纯静态前端（原生 ES Module + CSS，无 npm 打包）
+  - 路由：`https://chat.lkz.pub/1` 直接进入 1 号房间；`/` 输入房间号
+  - 设备身份：`localStorage` 随机生成设备 id，昵称随机、可修改
+  - 文字 / 图片 / 视频 / 文件；微信风格气泡布局；「复制 / 删除」菜单
+    直接贴在消息气泡旁（移动端长按 / 桌面右键 / 点 ⋯ 均可呼出）
+  - 「按住 说话」发送语音消息（IMA ADPCM 20ms 帧、WebM/MP4 录制）
+  - 房间级多人语音通话：WS 中转 ADPCM 音频（16kHz 单声道约 8KB/s）
+  - 语音消息带「已听 / 未听」提示：只对收到的语音显示；
+    播放后上报服务端持久化并广播，刷新/换设备不丢状态
+  - 桌面 / 手机全屏铺满；用 `visualViewport` 高度变量适配手机浏览器
+    底部工具栏，输入栏不再被顶出屏幕
+  - 深色模式跟随系统
+- `server/`：单依赖（`ws`）Node 22 服务，监听 `127.0.0.1:8787`
+  - 无数据库：`data/rooms/<房间>.json` + `data/files/<附件 id>`
+  - 上传直传（原始二进制，`x-device-id` / `x-file-name` / `x-voice`）
+  - 媒体读取支持 Range（视频可拖进度）、`nosniff`、类型魔数校验
+  - **7 天自动清理**：过期消息 + 附件 + 空房间 JSON + 孤儿/临时文件
+  - WS：房间消息广播、在线人数、语音成员与音频帧中转（20ms 帧限流）
+  - 上传大小 / 房间消息上限 / 单房间人数等全部可配置
+- 语音后台保活（尽量而为，覆盖 iOS Safari / 鸿蒙浏览器 / 微信内置浏览器）：
+  静音 WAV `<audio loop>` 保活 + `navigator.audioSession.type = play-and-record`
+  + MediaSession 通话控制 + Wake Lock + AudioContext 自愈与麦克风重启看门狗
+
+**清理删除**
+- 删除 `apps/`（Flutter 客户端 + 旧 Fastify 服务）、`packages/`、`deploy/`、
+  `download/`（322MB 安装包）、根 `node_modules/`（570MB）及旧 workflow
+- 停用并删除旧 `chat-server.service`、停止 `coturn.service`（新语音走 WS 中转，
+  不再需要 TURN）；删除 `/opt/chat-server`、旧上传目录
+- 删除 MySQL `chat2` 数据库与账号
+- 清理远程测试机 `chat-test` 的 Flutter / Android SDK / 构建缓存（释放约 14GB）
+- 修复 nginx 站点根目录：由仓库根改为 `web/`，不再暴露源码等文件
+
 ## 2026-11-05
 
 ### ★ 客户端迁移到 Flutter（v3.0 客户端）

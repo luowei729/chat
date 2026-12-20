@@ -1,0 +1,40 @@
+# ============================================================
+# Web 版 CI
+# ------------------------------------------------------------
+# 后端是纯 JS（无构建步骤），前端是零构建静态文件，
+# 因此只跑后端单元/端到端测试即可。
+# ============================================================
+name: Web CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: web-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 后端测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 运行测试
+        run: npm test

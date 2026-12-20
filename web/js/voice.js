@@ -1,0 +1,922 @@
+/**
+ * ============================================================
+ * 语音客户端（WebSocket 中转 + IMA ADPCM 压缩）
+ * ------------------------------------------------------------
+ * 链路：
+ *   麦克风 → AudioWorklet(采集) → 重采样到 16kHz → ADPCM 编码
+ *        → WebSocket 二进制帧 → 服务端加 connId 头转发 → 其它成员
+ *        → ADPCM 解码 → AudioBufferSourceNode 按时间轴排队播放
+ *
+ * 为什么这样设计：
+ *   · 不依赖 WebRTC / TURN，任何网络都能通，服务器只转发字节；
+ *   · 16kHz ADPCM 约 8KB/s，8 人满员服务器出流量约 3.5Mbps；
+ *   · 播放端做了 120ms 抖动缓冲与时钟追赶，弱网下不爆音。
+ *
+ * 手机后台保活（尽力而为，覆盖 iOS Safari / 鸿蒙浏览器 / 微信内置浏览器）：
+ *   1. 循环播放一个「几乎无声」的 WAV（<audio loop>）：
+ *      这是移动端浏览器公认最稳的保活方式 —— 系统把它当作在放音频的页面，
+ *      不会冻结 JS/WebSocket/音频线程；iOS Safari、Chromium 内核浏览器、
+ *      微信 X5 内核都适用；
+ *   2. iOS 16.4+ 声明 audioSession.type = 'play-and-record'，
+ *      把页面登记为「通话类」音频会话，切后台/锁屏时允许继续采集与播放；
+ *   3. MediaSession 注册通话控制，锁屏界面可静音/挂断；
+ *   4. Wake Lock 防止屏幕自动熄灭（支持的浏览器）；
+ *   5. AudioContext statechange / visibilitychange / pageshow / 看门狗：
+ *      切回前台或被系统打断（interrupted）后自动恢复上下文、麦克风与静音循环。
+ *   浏览器没有原生前台服务权限，若系统强制杀进程则无法保活，
+ *   这是 Web 的边界。
+ * ============================================================
+ */
+
+import {
+  AdpcmDecoder,
+  AdpcmEncoder,
+  Resampler,
+  VOICE_FRAME_SAMPLES,
+  VOICE_SAMPLE_RATE,
+} from './codec.js';
+
+const JITTER_BUFFER_SECONDS = 0.12;
+
+function micErrorText(err) {
+  const name = err?.name || '';
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return '需要麦克风权限，请在浏览器地址栏或设置中允许后重试';
+  }
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') return '没有找到可用的麦克风';
+  if (name === 'NotReadableError') return '麦克风被其他应用占用';
+  return `无法打开麦克风：${err?.message || '未知错误'}`;
+}
+
+export class VoiceClient {
+  /**
+   * @param {object} opts
+   * @param {(bytes: Uint8Array) => boolean} opts.sendBinary 发送音频帧，返回是否已交给 WS
+   * @param {(msg: string) => void} opts.onError
+   * @param {(levels: Map<number, number>, selfConnId: number) => void} [opts.onLevels]
+   * @param {() => void} [opts.onToggleMuteRequest]
+   * @param {() => void} [opts.onHangupRequest]
+   */
+  constructor(opts) {
+    this.sendBinary = opts.sendBinary;
+    this.onError = opts.onError || (() => {});
+    this.onLevels = opts.onLevels || (() => {});
+    this.onToggleMuteRequest = opts.onToggleMuteRequest || (() => {});
+    this.onHangupRequest = opts.onHangupRequest || (() => {});
+
+    this.ctx = null;
+    this.workletLoaded = false;
+    this.selfConnId = 0;
+    this.active = false;
+    this.starting = false;
+    this.startToken = 0;
+    this.muted = false;
+    this.networkReady = false;
+
+    this.micStream = null;
+    this.sourceNode = null;
+    this.workletNode = null;
+    this.scriptNode = null;
+    this.scriptMute = null;
+    this.captureActive = false;
+
+    this.encoder = new AdpcmEncoder();
+    this.resampler = null;
+    this.pending = new Float32Array(0);
+
+    /** @type {Map<number, {decoder: AdpcmDecoder, nextTime: number, sources: Set<AudioBufferSourceNode>}>} */
+    this.speakers = new Map();
+    this.levels = new Map();
+    this.levelTimer = null;
+
+    this.wakeLock = null;
+    this.keepAliveOsc = null;
+    this.keepAliveGain = null;
+    this.prevAudioSessionType = null;
+
+    /* 后台保活：循环播放的静音 <audio> 与看门狗 */
+    this.silentAudio = null;
+    this.silentUrl = null;
+    this.watchdogTimer = null;
+    this.ctxStateBound = false;
+    this.wxBridgeBound = false;
+    this.gestureResumeBound = false;
+    this.resumeAttempts = 0;
+
+    this.onVisibilityBound = this.onVisibilityChange.bind(this);
+    document.addEventListener('visibilitychange', this.onVisibilityBound);
+    /**
+     * 页面从 bfcache 恢复 / 从后台唤醒时，浏览器可能把 AudioContext 挂起，
+     * pageshow 与 visibilitychange 都监听一次更稳。
+     */
+    window.addEventListener('pageshow', () => {
+      if (this.active) this.tryResumeAudio();
+    });
+  }
+
+  isSupported() {
+    return !!(
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      navigator.mediaDevices.getUserMedia &&
+      (window.AudioContext || window.webkitAudioContext)
+    );
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 生命周期                                                            */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * 用户点击「加入语音」时同步调用，趁用户手势把 AudioContext 建好并解锁自动播放
+   */
+  async prepare() {
+    try {
+      await this.ensureContext();
+      if (this.ctx && this.ctx.state !== 'running') {
+        await this.ctx.resume().catch(() => {});
+      }
+      /**
+       * 必须趁用户手势把静音循环和音频会话解锁
+       * ------------------------------------------------------------
+       * iOS Safari / 微信内置浏览器要求媒体播放由用户手势触发。
+       * 等服务端确认 voice:state 再播放就太晚了（已脱离手势），
+       * 所以点击「加入语音」时就先把后台保活音轨启动起来。
+       */
+      this.setupAudioSession();
+      this.setupSilentLoop();
+      this.setupMediaSession();
+      this.bindResumeOnGesture();
+    } catch {
+      /* 后面 start 会再报错 */
+    }
+  }
+
+  /**
+   * 服务端确认自己已进入语音后调用，开始采集与播放
+   */
+  async start(connId) {
+    this.selfConnId = connId;
+    this.networkReady = true;
+    this.muted = false;
+
+    if (!this.isSupported()) {
+      this.onError('当前浏览器不支持麦克风采集，请更换 Chrome / Safari / Edge');
+      return;
+    }
+    if (this.active || this.starting) return;
+    this.starting = true;
+    const token = ++this.startToken;
+
+    try {
+      await this.ensureContext();
+      if (token !== this.startToken) return;
+      if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
+      if (token !== this.startToken) return;
+      this.setupAudioSession();
+      this.setupMediaSession();
+      this.setupKeepAlive();
+      this.setupSilentLoop();
+      await this.requestWakeLock();
+      await this.startCapture(token);
+      if (token !== this.startToken) return;
+      this.active = true;
+      this.startLevelTimer();
+      this.startWatchdog();
+    } catch (err) {
+      this.cleanupAudio();
+      this.onError(micErrorText(err));
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  async stop() {
+    this.cleanupAudio();
+  }
+
+  cleanupAudio() {
+    // 递增 token：正在异步启动中的 start() 检查到后会自行放弃
+    this.startToken++;
+    this.starting = false;
+    this.active = false;
+    this.networkReady = false;
+    this.stopCapture();
+    this.clearSpeakers();
+    this.stopKeepAlive();
+    this.stopSilentLoop();
+    this.stopWatchdog();
+    this.releaseWakeLock();
+    this.teardownMediaSession();
+    this.restoreAudioSession();
+    this.stopLevelTimer();
+    this.levels.clear();
+    if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    }
+    if (this.levelTimer) {
+      clearTimeout(this.levelTimer);
+      this.levelTimer = null;
+    }
+  }
+
+  /** WS 断开/重连时调用：重连后 connId 会变、远端连接全部重建 */
+  resetForReconnect(newConnId) {
+    this.selfConnId = newConnId;
+    this.clearSpeakers();
+    this.encoder = new AdpcmEncoder();
+    this.pending = new Float32Array(0);
+    this.levels.clear();
+    this.networkReady = true;
+  }
+
+  setNetworkReady(ready) {
+    this.networkReady = !!ready;
+    if (!ready) {
+      this.clearSpeakers();
+      this.levels.clear();
+    }
+  }
+
+  setMuted(muted) {
+    this.muted = !!muted;
+  }
+
+  get isActive() {
+    return this.active;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* AudioContext 与采集                                                 */
+  /* ------------------------------------------------------------------ */
+
+  async ensureContext() {
+    if (this.ctx) return this.ctx;
+    let ctx;
+    try {
+      ctx = new AudioContext({ sampleRate: VOICE_SAMPLE_RATE, latencyHint: 'interactive' });
+    } catch {
+      ctx = new AudioContext();
+    }
+    this.ctx = ctx;
+    if (Math.abs(ctx.sampleRate - VOICE_SAMPLE_RATE) > 1) {
+      this.resampler = new Resampler(ctx.sampleRate, VOICE_SAMPLE_RATE);
+    }
+    /**
+     * 监听 AudioContext 被系统挂起（切后台 / 来电 / 锁屏）
+     * state: running / suspended / interrupted（Safari 特有）
+     * 只要还在通话中就尝试拉起来，恢复失败也没关系，
+     * 看门狗与回到前台的事件会继续重试。
+     */
+    if (!this.ctxStateBound) {
+      this.ctxStateBound = true;
+      ctx.addEventListener('statechange', () => {
+        if (!this.active) return;
+        if (ctx.state !== 'running') {
+          ctx.resume().catch(() => {});
+        }
+      });
+    }
+    return ctx;
+  }
+
+  async startCapture(token = this.startToken) {
+    if (this.captureActive) return;
+    const ctx = await this.ensureContext();
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+      video: false,
+    });
+    if (token !== this.startToken) {
+      for (const t of stream.getTracks()) t.stop();
+      return;
+    }
+    this.micStream = stream;
+    this.pending = new Float32Array(0);
+    this.encoder = new AdpcmEncoder();
+
+    const source = ctx.createMediaStreamSource(stream);
+    this.sourceNode = source;
+
+    // 优先 AudioWorklet（音频线程，稳定）；失败则退回 ScriptProcessor
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        if (!this.workletLoaded) {
+          await ctx.audioWorklet.addModule('/audio-worklet.js');
+          if (token !== this.startToken) return;
+          this.workletLoaded = true;
+        }
+        const node = new AudioWorkletNode(ctx, 'pcm-capture', {
+          numberOfInputs: 1,
+          numberOfOutputs: 0,
+          channelCount: 1,
+          channelCountMode: 'explicit',
+        });
+        node.port.onmessage = (ev) => {
+          if (this.captureActive) this.pushCaptured(ev.data);
+        };
+        source.connect(node);
+        this.workletNode = node;
+        this.captureActive = true;
+        return;
+      } catch (err) {
+        console.warn('[voice] AudioWorklet 不可用，退回 ScriptProcessor', err);
+      }
+    }
+
+    const bufSize = 1024;
+    const node = ctx.createScriptProcessor(bufSize, 1, 1);
+    node.onaudioprocess = (ev) => {
+      if (!this.captureActive) return;
+      const ch = ev.inputBuffer.getChannelData(0);
+      this.pushCaptured(new Float32Array(ch));
+    };
+    // ScriptProcessor 需要连到 destination 才会被驱动；串一个 0 增益节点避免自己听到自己
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    source.connect(node);
+    node.connect(mute);
+    mute.connect(ctx.destination);
+    this.scriptNode = node;
+    this.scriptMute = mute;
+    this.captureActive = true;
+  }
+
+  stopCapture() {
+    this.captureActive = false;
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch {
+        /* 忽略 */
+      }
+      this.workletNode = null;
+    }
+    if (this.scriptNode) {
+      try {
+        this.scriptNode.onaudioprocess = null;
+        this.scriptNode.disconnect();
+        this.scriptMute?.disconnect();
+      } catch {
+        /* 忽略 */
+      }
+      this.scriptNode = null;
+      this.scriptMute = null;
+    }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {
+        /* 忽略 */
+      }
+      this.sourceNode = null;
+    }
+    if (this.micStream) {
+      for (const t of this.micStream.getTracks()) {
+        try {
+          t.stop();
+        } catch {
+          /* 忽略 */
+        }
+      }
+      this.micStream = null;
+    }
+    this.pending = new Float32Array(0);
+  }
+
+  /**
+   * 采集回调：重采样 → 攒满 320 采样 → ADPCM 编码 → 发送
+   */
+  pushCaptured(raw) {
+    if (!raw || !raw.length) return;
+
+    let samples = this.resampler ? this.resampler.push(raw) : raw;
+    if (!samples.length) return;
+
+    // 语音活动检测（仅用于 UI 说话高亮）
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+    this.levels.set(this.selfConnId, Math.sqrt(sum / samples.length));
+    this.scheduleLevels();
+
+    if (this.pending.length) {
+      const merged = new Float32Array(this.pending.length + samples.length);
+      merged.set(this.pending);
+      merged.set(samples, this.pending.length);
+      this.pending = merged;
+    } else {
+      this.pending = samples.slice ? samples.slice() : new Float32Array(samples);
+    }
+
+    while (this.pending.length >= VOICE_FRAME_SAMPLES) {
+      const frame = this.pending.slice(0, VOICE_FRAME_SAMPLES);
+      this.pending = this.pending.slice(VOICE_FRAME_SAMPLES);
+      if (!this.active && !this.captureActive) return;
+      // 静音 / 断网时不编码也不发送，保证与接收端解码器状态仍然一致
+      if (this.muted || !this.networkReady) continue;
+      const bytes = this.encoder.encodeFrame(frame);
+      this.sendBinary(bytes);
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 播放（服务端转发的音频帧）                                          */
+  /* ------------------------------------------------------------------ */
+
+  handleBinary(buffer) {
+    if (!this.ctx || !this.active) return;
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength <= 4) return;
+
+    const view = new DataView(buffer);
+    const speakerId = view.getUint32(0, false);
+    if (speakerId === this.selfConnId) return;
+
+    const payload = new Uint8Array(buffer, 4);
+    if (payload.length === 0) return;
+
+    let st = this.speakers.get(speakerId);
+    if (!st) {
+      st = { decoder: new AdpcmDecoder(), nextTime: 0, sources: new Set() };
+      this.speakers.set(speakerId, st);
+    }
+
+    const samples = st.decoder.decodeFrame(payload);
+
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+    this.levels.set(speakerId, Math.sqrt(sum / samples.length));
+    this.scheduleLevels();
+
+    const ctx = this.ctx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+
+    const now = ctx.currentTime;
+    let when = st.nextTime;
+    if (!when || when < now + 0.02) {
+      // 首帧或欠载：重新建立一点抖动缓冲
+      when = now + JITTER_BUFFER_SECONDS;
+    }
+    if (when > now + 0.8) {
+      // 积压太多（切后台回来常见）：丢掉旧的，重新对齐
+      this.stopSpeakerSources(st);
+      when = now + JITTER_BUFFER_SECONDS;
+    }
+
+    try {
+      const audioBuf = ctx.createBuffer(1, samples.length, VOICE_SAMPLE_RATE);
+      audioBuf.copyToChannel(samples, 0);
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      src.onended = () => {
+        st.sources.delete(src);
+        try {
+          src.disconnect();
+        } catch {
+          /* 忽略 */
+        }
+      };
+      src.start(when);
+      st.sources.add(src);
+      st.nextTime = when + audioBuf.duration;
+    } catch {
+      /* 播放失败忽略，下一帧会重试 */
+    }
+  }
+
+  /** 语音成员变化时清理已离开者的播放队列 */
+  setParticipants(ids) {
+    const alive = new Set(ids);
+    for (const [speakerId, st] of [...this.speakers.entries()]) {
+      if (!alive.has(speakerId)) {
+        this.stopSpeakerSources(st);
+        this.speakers.delete(speakerId);
+        this.levels.delete(speakerId);
+      }
+    }
+  }
+
+  stopSpeakerSources(st) {
+    for (const src of st.sources) {
+      try {
+        src.stop();
+      } catch {
+        /* 忽略 */
+      }
+      try {
+        src.disconnect();
+      } catch {
+        /* 忽略 */
+      }
+    }
+    st.sources.clear();
+    st.nextTime = 0;
+  }
+
+  clearSpeakers() {
+    for (const st of this.speakers.values()) this.stopSpeakerSources(st);
+    this.speakers.clear();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 说话电平（UI 高亮）                                                 */
+  /* ------------------------------------------------------------------ */
+
+  scheduleLevels() {
+    if (this.levelTimer) return;
+    this.levelTimer = setTimeout(() => {
+      this.levelTimer = null;
+      if (!this.active) return;
+      const map = new Map(this.levels);
+      this.onLevels(map, this.selfConnId);
+      // 电平衰减：没有新帧进来的说话者下一轮自动归零
+      for (const key of [...this.levels.keys()]) {
+        this.levels.set(key, this.levels.get(key) * 0.35);
+      }
+    }, 120);
+  }
+
+  startLevelTimer() {
+    if (this.levelTimer) return;
+    this.levelTimer = setTimeout(() => {
+      this.levelTimer = null;
+      if (!this.active) return;
+      const map = new Map(this.levels);
+      this.onLevels(map, this.selfConnId);
+      for (const key of [...this.levels.keys()]) {
+        this.levels.set(key, this.levels.get(key) * 0.35);
+      }
+      this.levelTimer = null;
+    }, 200);
+  }
+
+  stopLevelTimer() {
+    if (this.levelTimer) {
+      clearTimeout(this.levelTimer);
+      this.levelTimer = null;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 后台保活相关                                                        */
+  /* ------------------------------------------------------------------ */
+
+  async requestWakeLock() {
+    try {
+      if (!('wakeLock' in navigator)) return;
+      this.wakeLock = await navigator.wakeLock.request('screen');
+      this.wakeLock.addEventListener('release', () => {
+        this.wakeLock = null;
+      });
+    } catch {
+      /* 不支持或用户拒绝，忽略 */
+    }
+  }
+
+  releaseWakeLock() {
+    try {
+      this.wakeLock?.release();
+    } catch {
+      /* 忽略 */
+    }
+    this.wakeLock = null;
+  }
+
+  onVisibilityChange() {
+    if (!this.active && !this.starting) return;
+    if (document.visibilityState === 'visible') {
+      // 回到前台：恢复被系统打断的音频上下文、麦克风与 Wake Lock
+      this.tryResumeAudio();
+      if (!this.wakeLock) this.requestWakeLock();
+    } else {
+      /**
+       * 进入后台：
+       *   · 确保静音循环音轨在播（系统才会把页面当成「音频应用」而不冻结）；
+       *   · 尝试让 AudioContext 保持 running。
+       */
+      this.ensureSilentLoopPlaying();
+      if (this.ctx && this.ctx.state !== 'running') {
+        this.ctx.resume().catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * 生成一段 1 秒、8kHz 单声道 8bit 的「几乎无声」WAV（data URL）
+   * ------------------------------------------------------------
+   * 为什么不直接用纯 0 值静音：
+   *   部分系统会优化掉全零音轨，判定为「未播放音频」而不保活。
+   *   这里用 ±1 的极微小波形（约 -42dB，人耳完全听不到），
+   *   配合 volume 0.05 更低于底噪，但音频输出流真实存在。
+   */
+  buildSilentWavDataUrl() {
+    const sampleRate = 8000;
+    const seconds = 1;
+    const dataLength = sampleRate * seconds;
+    const buffer = new ArrayBuffer(44 + dataLength);
+    const view = new DataView(buffer);
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataLength, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true); // PCM 子块大小
+    view.setUint16(20, 1, true); // 格式：PCM
+    view.setUint16(22, 1, true); // 声道数
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true); // byteRate（8bit 单声道 = 采样率）
+    view.setUint16(32, 1, true); // blockAlign
+    view.setUint16(34, 8, true); // 位深
+    writeStr(36, 'data');
+    view.setUint32(40, dataLength, true);
+    for (let i = 0; i < dataLength; i++) {
+      // 8bit 无符号：128 为静音，±1 的微弱正弦
+      const sample = 128 + Math.round(Math.sin((i * 440 * 2 * Math.PI) / sampleRate));
+      view.setUint8(44 + i, Math.max(0, Math.min(255, sample)));
+    }
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return `data:audio/wav;base64,${btoa(binary)}`;
+  }
+
+  /**
+   * 启动后台保活用的循环静音 <audio>
+   * ------------------------------------------------------------
+   * 为什么用 <audio> 而不是 WebAudio 振荡器：
+   *   · iOS Safari 切后台会挂起 WebAudio，但会继续播放 <audio>；
+   *   · Chromium（含鸿蒙浏览器 / 微信 X5）不会冻结正在播放音频的页面；
+   *   · 必须由用户手势触发（所以 prepare() 里就会调用）。
+   */
+  setupSilentLoop() {
+    if (this.silentAudio) {
+      this.ensureSilentLoopPlaying();
+      this.setupWeixinBridge();
+      return;
+    }
+    try {
+      if (!this.silentUrl) this.silentUrl = this.buildSilentWavDataUrl();
+      const audio = new Audio(this.silentUrl);
+      audio.loop = true;
+      audio.preload = 'auto';
+      audio.volume = 0.05;
+      audio.setAttribute('playsinline', '');
+      audio.setAttribute('webkit-playsinline', '');
+      audio.style.cssText =
+        'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0.01;pointer-events:none;';
+      document.body.appendChild(audio);
+      this.silentAudio = audio;
+
+      // 被系统/浏览器暂停时（切后台、来电打断）仍在通话中就自动重播
+      audio.addEventListener('pause', () => {
+        if (this.active || this.starting) {
+          setTimeout(() => this.ensureSilentLoopPlaying(), 300);
+        }
+      });
+      audio.addEventListener('error', () => {
+        /* 单个浏览器不支持时忽略，不影响语音主流程 */
+      });
+    } catch {
+      this.silentAudio = null;
+      return;
+    }
+    this.ensureSilentLoopPlaying();
+    this.setupWeixinBridge();
+  }
+
+  ensureSilentLoopPlaying() {
+    const audio = this.silentAudio;
+    if (!audio || !audio.paused) return;
+    try {
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {
+      /* 忽略：等待下一次手势/看门狗重试 */
+    }
+  }
+
+  stopSilentLoop() {
+    const audio = this.silentAudio;
+    this.silentAudio = null;
+    if (!audio) return;
+    try {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      if (audio.parentNode) audio.parentNode.removeChild(audio);
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /**
+   * 微信内置浏览器：等 WeixinJSBridge 就绪后再触发一次播放；
+   * 微信 iOS/安卓的 X5 内核对媒体播放时机有额外限制。
+   */
+  setupWeixinBridge() {
+    if (this.wxBridgeBound) return;
+    this.wxBridgeBound = true;
+    document.addEventListener(
+      'WeixinJSBridgeReady',
+      () => {
+        if (this.active || this.starting || this.silentAudio) {
+          this.ensureSilentLoopPlaying();
+        }
+      },
+      false,
+    );
+    try {
+      if (typeof window.WeixinJSBridge !== 'undefined') {
+        this.ensureSilentLoopPlaying();
+      }
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /**
+   * 通话期间每次用户触碰页面都尝试恢复音频上下文
+   * （iOS 从「被来电打断」恢复时，必须重新获得用户激活）
+   */
+  bindResumeOnGesture() {
+    if (this.gestureResumeBound) return;
+    this.gestureResumeBound = true;
+    const onGesture = () => {
+      if (this.active) this.tryResumeAudio();
+    };
+    document.addEventListener('pointerdown', onGesture, { passive: true });
+    document.addEventListener('touchstart', onGesture, { passive: true });
+    document.addEventListener('keydown', onGesture);
+  }
+
+  /**
+   * 通话进行中的「自愈」：
+   *   1. AudioContext 不是 running → resume；
+   *   2. 静音循环被暂停 → 重播；
+   *   3. 麦克风轨道被系统结束 → 重新采集。
+   */
+  tryResumeAudio() {
+    if (!this.active && !this.starting) return;
+    try {
+      if (this.ctx && this.ctx.state !== 'running') {
+        this.ctx.resume().catch(() => {});
+      }
+      this.ensureSilentLoopPlaying();
+      this.ensureCaptureAlive();
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /** 看门狗：每 1.5 秒检查一次保活状态（后台时会被浏览器降频，属正常） */
+  startWatchdog() {
+    this.stopWatchdog();
+    this.watchdogTimer = setInterval(() => {
+      if (!this.active) return;
+      if (document.visibilityState === 'hidden') {
+        this.ensureSilentLoopPlaying();
+        if (this.ctx && this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+        return;
+      }
+      this.tryResumeAudio();
+      if (!this.wakeLock) this.requestWakeLock();
+    }, 1500);
+  }
+
+  stopWatchdog() {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  /** 麦克风轨道被系统结束时（切后台常见）重新打开采集 */
+  ensureCaptureAlive() {
+    if (!this.active || this.starting) return;
+    const stream = this.micStream;
+    if (!stream) return;
+    const tracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
+    if (tracks.length === 0) return;
+    const anyLive = tracks.some((t) => t.readyState === 'live');
+    if (anyLive) return;
+
+    // 轨道已 ended：重启采集（复用同一个 AudioContext 与 selfConnId）
+    this.captureActive = false;
+    this.stopCapture();
+    this.encoder = new AdpcmEncoder();
+    this.pending = new Float32Array(0);
+    const token = this.startToken;
+    this.startCapture(token).catch(() => {});
+  }
+
+  /** iOS 16.4+ Safari：声明为「播放与录音」音频会话，后台/锁屏更容易保活 */
+  setupAudioSession() {
+    try {
+      if (navigator.audioSession) {
+        // 只记录一次原始值：prepare 与 start 都会调用本方法，
+        // 重复记录会把 'play-and-record' 当成原值，导致退出后无法恢复
+        if (this.prevAudioSessionType === null) {
+          this.prevAudioSessionType = navigator.audioSession.type;
+        }
+        navigator.audioSession.type = 'play-and-record';
+      }
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  restoreAudioSession() {
+    try {
+      if (navigator.audioSession && this.prevAudioSessionType) {
+        navigator.audioSession.type = this.prevAudioSessionType;
+      }
+    } catch {
+      /* 忽略 */
+    }
+    this.prevAudioSessionType = null;
+  }
+
+  setupMediaSession() {
+    try {
+      if (!('mediaSession' in navigator)) return;
+      if (typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: '语音通话中',
+          artist: '临时聊天室',
+          album: '通话已接通',
+        });
+      }
+      navigator.mediaSession.playbackState = 'playing';
+      const set = (action, fn) => {
+        try {
+          navigator.mediaSession.setActionHandler(action, fn);
+        } catch {
+          /* 该动作不支持 */
+        }
+      };
+      set('togglemicrophone', () => this.onToggleMuteRequest());
+      set('hangup', () => this.onHangupRequest());
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  teardownMediaSession() {
+    try {
+      if (!('mediaSession' in navigator)) return;
+      navigator.mediaSession.playbackState = 'none';
+      navigator.mediaSession.setActionHandler('togglemicrophone', null);
+      navigator.mediaSession.setActionHandler('hangup', null);
+      navigator.mediaSession.metadata = null;
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /**
+   * 极低电平（约 -90dB）的 WebAudio 持续振荡器
+   * 与静音 <audio> 并用：Chromium 系浏览器下双保险；
+   * 音量低于任何设备底噪，不会被人耳听到。
+   */
+  setupKeepAlive() {
+    if (!this.ctx || this.keepAliveOsc) return;
+    try {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 60;
+      gain.gain.value = 0.00003;
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start();
+      this.keepAliveOsc = osc;
+      this.keepAliveGain = gain;
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  stopKeepAlive() {
+    try {
+      this.keepAliveOsc?.stop();
+      this.keepAliveOsc?.disconnect();
+      this.keepAliveGain?.disconnect();
+    } catch {
+      /* 忽略 */
+    }
+    this.keepAliveOsc = null;
+    this.keepAliveGain = null;
+  }
+}

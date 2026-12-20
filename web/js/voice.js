@@ -16,13 +16,18 @@
  *   1. 循环播放一个「几乎无声」的 WAV（<audio loop>）：
  *      这是移动端浏览器公认最稳的保活方式 —— 系统把它当作在放音频的页面，
  *      不会冻结 JS/WebSocket/音频线程；iOS Safari、Chromium 内核浏览器、
- *      微信 X5 内核都适用；
+ *      微信 X5 内核都适用（iOS volume 只读 → 用绝对静音波形，其它平台用微幅波形）；
  *   2. iOS 16.4+ 声明 audioSession.type = 'play-and-record'，
  *      把页面登记为「通话类」音频会话，切后台/锁屏时允许继续采集与播放；
  *   3. MediaSession 注册通话控制，锁屏界面可静音/挂断；
  *   4. Wake Lock 防止屏幕自动熄灭（支持的浏览器）；
- *   5. AudioContext statechange / visibilitychange / pageshow / 看门狗：
- *      切回前台或被系统打断（interrupted）后自动恢复上下文、麦克风与静音循环。
+ *   5. 采集链路保持「被渲染」：AudioWorklet 输出经 0 增益接到 destination，
+ *      再加一个只丢弃数据的 MediaRecorder 维持平台级采集会话 ——
+ *      Chromium 后台只驱动接到 destination 的音频节点，且 Android 系系统
+ *      会掐掉没有活跃采集会话的后台麦克风（鸿蒙浏览器后台麦失效就出在这里）；
+ *   6. AudioContext statechange / visibilitychange / pageshow / 看门狗：
+ *      切回前台或被系统打断（interrupted）后自动恢复上下文、麦克风与静音循环；
+ *      采集停摆、轨道被掐、后台 3A 输出全零时自动重启采集（必要时临时关 3A）。
  *   浏览器没有原生前台服务权限，若系统强制杀进程则无法保活，
  *   这是 Web 的边界。
  * ============================================================
@@ -76,9 +81,23 @@ export class VoiceClient {
     this.micStream = null;
     this.sourceNode = null;
     this.workletNode = null;
+    /** worklet 输出接到 destination 的 0 增益节点（让采集链路成为被渲染的活跃音频图） */
+    this.workletMute = null;
     this.scriptNode = null;
     this.scriptMute = null;
     this.captureActive = false;
+    /** 后台保活用 MediaRecorder（丢弃数据，仅维持平台“正在采集”会话） */
+    this.keepAliveRecorder = null;
+    /** 最近一次收到采集回调的时间 / 最近一次收到非零采样的时间 */
+    this.lastCaptureAt = 0;
+    this.lastNonZeroAt = 0;
+    /** 采集恢复节流与后台全零恢复计数 */
+    this.restarting = false;
+    this.lastRestartAt = 0;
+    this.restartDelay = 2000;
+    this.bgZeroRestarts = 0;
+    /** 是否临时关闭 3A（回声消除/降噪/自动增益）—— 用于绕过后台 3A 输出全零的 bug */
+    this.forceNo3A = false;
 
     this.encoder = new AdpcmEncoder();
     this.resampler = null;
@@ -167,6 +186,13 @@ export class VoiceClient {
     if (this.active || this.starting) return;
     this.starting = true;
     const token = ++this.startToken;
+    // 每次新通话重置采集恢复状态
+    this.forceNo3A = false;
+    this.bgZeroRestarts = 0;
+    this.restartDelay = 2000;
+    this.lastRestartAt = 0;
+    this.lastCaptureAt = 0;
+    this.lastNonZeroAt = 0;
 
     try {
       await this.ensureContext();
@@ -201,6 +227,11 @@ export class VoiceClient {
     this.starting = false;
     this.active = false;
     this.networkReady = false;
+    this.restarting = false;
+    this.forceNo3A = false;
+    this.bgZeroRestarts = 0;
+    this.restartDelay = 2000;
+    this.lastRestartAt = 0;
     this.stopCapture();
     this.clearSpeakers();
     this.stopKeepAlive();
@@ -284,15 +315,37 @@ export class VoiceClient {
     if (this.captureActive) return;
     const ctx = await this.ensureContext();
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-      },
-      video: false,
-    });
+    /**
+     * 音频约束
+     * ------------------------------------------------------------
+     * 默认开启 3A（回声消除 / 降噪 / 自动增益）：
+     *   外放时对方声音会灌回麦克风，没有回声消除会形成啸叫。
+     * forceNo3A 为 true 时全部关闭：
+     *   部分 Android 14+ / 鸿蒙 Chromium 内核在后台时，
+     *   3A 处理器会持续输出全零采样（Chromium issue 502356103），
+     *   表现为「后台麦没声音」，关掉 3A 可以恢复采集。
+     */
+    const constraints = this.forceNo3A
+      ? {
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 1,
+          },
+          video: false,
+        }
+      : {
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+          video: false,
+        };
+
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
     if (token !== this.startToken) {
       for (const t of stream.getTracks()) t.stop();
       return;
@@ -300,6 +353,33 @@ export class VoiceClient {
     this.micStream = stream;
     this.pending = new Float32Array(0);
     this.encoder = new AdpcmEncoder();
+    this.lastCaptureAt = Date.now();
+    this.lastNonZeroAt = Date.now();
+
+    // 轨道被系统回收（切后台被系统掐麦）时立刻尝试恢复
+    for (const track of stream.getAudioTracks ? stream.getAudioTracks() : []) {
+      try {
+        track.addEventListener('ended', () => {
+          if (this.active) this.ensureCaptureAlive();
+        });
+        track.addEventListener('mute', () => {
+          if (this.active) this.ensureCaptureAlive();
+        });
+      } catch {
+        /* 个别旧浏览器不支持事件，忽略 */
+      }
+    }
+
+    /**
+     * 额外挂一个只丢弃数据的 MediaRecorder
+     * ------------------------------------------------------------
+     * Android 系浏览器（含鸿蒙浏览器）只有在「正在采集/录制」的会话
+     * 被明确登记时，才会给后台页面保留麦克风使用权。
+     * AudioWorklet 单独工作时，切后台后系统可能直接掐掉麦克风。
+     * MediaRecorder 启动后，浏览器/系统的采集会话保持活跃，
+     * 数据在 ondataavailable 里直接丢弃（每 5 秒一片，内存有界）。
+     */
+    this.startCaptureKeepAliveRecorder(stream);
 
     const source = ctx.createMediaStreamSource(stream);
     this.sourceNode = source;
@@ -312,17 +392,33 @@ export class VoiceClient {
           if (token !== this.startToken) return;
           this.workletLoaded = true;
         }
+        /**
+         * numberOfOutputs 必须是 1，并且连到 destination（经 0 增益）
+         * ------------------------------------------------------------
+         * Chromium 的音频图是从 destination 往回拉取的：
+         * 之前写成 numberOfOutputs: 0 且不接 destination，
+         * 前台时还能被处理，但页面切后台后就可能被优化掉，
+         * 表现为「静音循环还在响（页面没冻结），但麦克风没有数据」——
+         * 这正是鸿蒙浏览器后台麦失效的原因。
+         * 接一个 0 增益节点到 destination：节点成为活跃渲染图的一部分，
+         * 后台也会被持续拉取；增益为 0 不会把麦克风声音放出来。
+         */
         const node = new AudioWorkletNode(ctx, 'pcm-capture', {
           numberOfInputs: 1,
-          numberOfOutputs: 0,
+          numberOfOutputs: 1,
           channelCount: 1,
           channelCountMode: 'explicit',
         });
         node.port.onmessage = (ev) => {
           if (this.captureActive) this.pushCaptured(ev.data);
         };
+        const mute = ctx.createGain();
+        mute.gain.value = 0;
         source.connect(node);
+        node.connect(mute);
+        mute.connect(ctx.destination);
         this.workletNode = node;
+        this.workletMute = mute;
         this.captureActive = true;
         return;
       } catch (err) {
@@ -348,8 +444,44 @@ export class VoiceClient {
     this.captureActive = true;
   }
 
+  /** 启动只丢弃数据的 MediaRecorder，维持平台级采集会话（后台保麦） */
+  startCaptureKeepAliveRecorder(stream) {
+    this.stopKeepAliveRecorder();
+    if (typeof MediaRecorder === 'undefined') return;
+    try {
+      let rec;
+      try {
+        rec = new MediaRecorder(stream, { audioBitsPerSecond: 16000 });
+      } catch {
+        rec = new MediaRecorder(stream);
+      }
+      rec.ondataavailable = () => {
+        /* 丢弃编码数据，只为让浏览器/系统认为仍在采集 */
+      };
+      rec.onerror = () => {};
+      rec.start(5000);
+      this.keepAliveRecorder = rec;
+    } catch {
+      this.keepAliveRecorder = null;
+    }
+  }
+
+  stopKeepAliveRecorder() {
+    const rec = this.keepAliveRecorder;
+    this.keepAliveRecorder = null;
+    if (!rec) return;
+    try {
+      rec.ondataavailable = null;
+      rec.onerror = null;
+      if (rec.state !== 'inactive') rec.stop();
+    } catch {
+      /* 忽略 */
+    }
+  }
+
   stopCapture() {
     this.captureActive = false;
+    this.stopKeepAliveRecorder();
     if (this.workletNode) {
       try {
         this.workletNode.port.onmessage = null;
@@ -358,6 +490,14 @@ export class VoiceClient {
         /* 忽略 */
       }
       this.workletNode = null;
+    }
+    if (this.workletMute) {
+      try {
+        this.workletMute.disconnect();
+      } catch {
+        /* 忽略 */
+      }
+      this.workletMute = null;
     }
     if (this.scriptNode) {
       try {
@@ -389,6 +529,7 @@ export class VoiceClient {
       this.micStream = null;
     }
     this.pending = new Float32Array(0);
+    this.lastCaptureAt = 0;
   }
 
   /**
@@ -396,6 +537,17 @@ export class VoiceClient {
    */
   pushCaptured(raw) {
     if (!raw || !raw.length) return;
+
+    // 记录采集活性：看门狗据此判断采集链路是否停摆 / 是否全零
+    this.lastCaptureAt = Date.now();
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] !== 0) {
+        this.lastNonZeroAt = Date.now();
+        // 收到真实信号：把重启退避重置回最短，下次异常能尽快恢复
+        this.restartDelay = 2000;
+        break;
+      }
+    }
 
     let samples = this.resampler ? this.resampler.push(raw) : raw;
     if (!samples.length) return;
@@ -592,19 +744,34 @@ export class VoiceClient {
   onVisibilityChange() {
     if (!this.active && !this.starting) return;
     if (document.visibilityState === 'visible') {
-      // 回到前台：恢复被系统打断的音频上下文、麦克风与 Wake Lock
-      this.tryResumeAudio();
+      /**
+       * 回到前台：
+       *   · 后台临时关闭的 3A 恢复回来（重新开启回声消除），
+       *   · 重置后台恢复计数与退避时间，
+       *   · 恢复被系统打断的音频上下文、麦克风与 Wake Lock。
+       */
+      const needRestore3A = this.forceNo3A;
+      this.forceNo3A = false;
+      this.bgZeroRestarts = 0;
+      this.restartDelay = 2000;
+      if (needRestore3A && this.active) {
+        this.restartCapture();
+      } else {
+        this.tryResumeAudio();
+      }
       if (!this.wakeLock) this.requestWakeLock();
     } else {
       /**
        * 进入后台：
        *   · 确保静音循环音轨在播（系统才会把页面当成「音频应用」而不冻结）；
-       *   · 尝试让 AudioContext 保持 running。
+       *   · 尝试让 AudioContext 保持 running；
+       *   · 确保采集链路健康（被系统掐麦/节点被优化掉时自动重启）。
        */
       this.ensureSilentLoopPlaying();
       if (this.ctx && this.ctx.state !== 'running') {
         this.ctx.resume().catch(() => {});
       }
+      this.ensureCaptureAlive();
     }
   }
 
@@ -830,9 +997,12 @@ export class VoiceClient {
     this.stopWatchdog();
     this.watchdogTimer = setInterval(() => {
       if (!this.active) return;
+      this.ensureSilentLoopPlaying();
+      if (this.ctx && this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+      // 采集链路自愈：前台后台都检查（后台被系统掐麦/节点停摆时自动重启）
+      this.ensureCaptureAlive();
       if (document.visibilityState === 'hidden') {
-        this.ensureSilentLoopPlaying();
-        if (this.ctx && this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+        this.ensureBackgroundCapture();
         return;
       }
       this.tryResumeAudio();
@@ -847,23 +1017,80 @@ export class VoiceClient {
     }
   }
 
-  /** 麦克风轨道被系统结束时（切后台常见）重新打开采集 */
+  /**
+   * 采集链路自愈
+   * ------------------------------------------------------------
+   * 检测三种失效并重启采集（复用同一个 AudioContext 与 selfConnId）：
+   *   1. 麦克风轨道 ended / muted（系统切后台掐麦、来电打断）；
+   *   2. captureActive 但 2.5 秒没有收到采集回调（节点被浏览器后台优化掉）；
+   *   3. 没有任何 micStream。
+   * 重启有退避（2s 起、每次翻倍、最长 30s），后台权限被拒时静默等待下一次重试；
+   * 一旦收到非零采样就把退避重置回 2s。
+   */
   ensureCaptureAlive() {
-    if (!this.active || this.starting) return;
+    if (!this.active || this.starting || this.restarting) return;
+    const now = Date.now();
     const stream = this.micStream;
-    if (!stream) return;
-    const tracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
-    if (tracks.length === 0) return;
-    const anyLive = tracks.some((t) => t.readyState === 'live');
-    if (anyLive) return;
+    const tracks = stream && stream.getAudioTracks ? stream.getAudioTracks() : [];
 
-    // 轨道已 ended：重启采集（复用同一个 AudioContext 与 selfConnId）
-    this.captureActive = false;
-    this.stopCapture();
-    this.encoder = new AdpcmEncoder();
-    this.pending = new Float32Array(0);
+    const dead = !stream || tracks.length === 0 || tracks.some((t) => t.readyState !== 'live');
+    const mutedTrack = tracks.some((t) => t.muted === true);
+    const stalled =
+      this.captureActive && this.lastCaptureAt > 0 && now - this.lastCaptureAt > 2500;
+
+    if (!dead && !mutedTrack && !stalled) return;
+    if (now - this.lastRestartAt < this.restartDelay) return;
+
+    this.lastRestartAt = now;
+    this.restartDelay = Math.min(30000, Math.max(2000, this.restartDelay * 2));
+    this.restartCapture();
+  }
+
+  /**
+   * 后台采集兜底
+   * ------------------------------------------------------------
+   * 1. 保活 MediaRecorder 掉了（被系统回收）→ 重新挂上；
+   * 2. 采集回调仍在，但持续输出精确全零超过 5 秒——
+   *    典型原因是 3A（回声消除/降噪/自动增益）在后台被浏览器停掉后
+   *    输出全零（Android 14+ Chromium 已知问题，鸿蒙浏览器同样存在）。
+   *    处理：关闭 3A 重启采集；每次后台最多尝试 2 次，避免反复重启耗电。
+   */
+  ensureBackgroundCapture() {
+    if (!this.keepAliveRecorder && this.micStream) {
+      this.startCaptureKeepAliveRecorder(this.micStream);
+    }
+    if (this.muted || !this.captureActive) return;
+    const now = Date.now();
+    // 回调停摆由 ensureCaptureAlive 处理，这里只处理「有回调但全零」
+    if (!this.lastCaptureAt || now - this.lastCaptureAt > 2500) return;
+    if (now - this.lastNonZeroAt < 5000) return;
+    if (this.bgZeroRestarts >= 2) return;
+    if (now - this.lastRestartAt < 5000) return;
+
+    this.bgZeroRestarts++;
+    this.forceNo3A = true;
+    this.lastNonZeroAt = now;
+    this.lastRestartAt = now;
+    this.restartCapture();
+  }
+
+  /** 重启麦克风采集（保留 connId 与音频上下文） */
+  async restartCapture() {
+    if (!this.active || this.restarting) return;
+    this.restarting = true;
     const token = this.startToken;
-    this.startCapture(token).catch(() => {});
+    try {
+      this.captureActive = false;
+      this.stopCapture();
+      this.encoder = new AdpcmEncoder();
+      this.pending = new Float32Array(0);
+      await this.startCapture(token);
+      this.lastCaptureAt = Date.now();
+    } catch {
+      /* 后台被系统禁止开麦等：忽略，由看门狗退避重试 */
+    } finally {
+      this.restarting = false;
+    }
   }
 
   /** iOS 16.4+ Safari：声明为「播放与录音」音频会话，后台/锁屏更容易保活 */

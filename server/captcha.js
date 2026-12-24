@@ -67,6 +67,8 @@ const FAILS_TO_PERMANENT = 4;
 
 /** 选项数量（3x3 共 9 张动态图） */
 const OPTION_COUNT = 9;
+/** 困难模式选项数量（4x4 共 16 张动态图）：被封禁过一次后启用，增加破解难度 */
+const HARD_OPTION_COUNT = 16;
 
 /* ------------------------------------------------------------------ */
 /* 数字笔画库（0-9）                                                    */
@@ -170,6 +172,31 @@ function shuffle(arr) {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+/**
+ * 生成一组选项对应的数字
+ * - 普通模式（9 张）：从 0-9 中随机抽 9 个不同数字；
+ * - 困难模式（16 张）：数字只有 10 个，答案数字只出现 1 次，
+ *   其余 15 张从另外 9 个数字里抽取（允许重复；每张的随机变换/种子/相位
+ *   都不同，看起来各不相同），保证答案唯一。
+ * @param {number} count
+ * @returns {{digits: Array, answerIndex: number}}
+ */
+export function pickOptionDigits(count) {
+  const pool = shuffle(DIGITS.slice());
+  if (count <= pool.length) {
+    const digits = pool.slice(0, count);
+    return { digits, answerIndex: Math.floor(Math.random() * digits.length) };
+  }
+  const answer = pool[0];
+  const distractors = pool.slice(1);
+  const digits = [answer, ...distractors];
+  while (digits.length < count) {
+    digits.push(distractors[Math.floor(Math.random() * distractors.length)]);
+  }
+  shuffle(digits);
+  return { digits, answerIndex: digits.indexOf(answer) };
 }
 
 /**
@@ -533,11 +560,11 @@ export class Captcha {
     const oldId = this.activeByIp.get(ip);
     if (oldId) this.challenges.delete(oldId);
 
-    const pool = DIGITS.slice();
-    shuffle(pool);
-    // 10 个数字里随机展示 9 张（3×3 网格），答案在已展示的 9 个之中
-    const chosen = pool.slice(0, OPTION_COUNT);
-    const answerIndex = Math.floor(Math.random() * OPTION_COUNT);
+    // 被封禁过（错 2 次进入 3 分钟封禁 / 再错进入 10 分钟封禁）后升为 16 张图（4×4），
+    // 增加人工辨认与脚本破解的难度；未犯错或只错 1 次时仍为 9 张（3×3）
+    const hard = block.fails >= FAILS_TO_FIRST_BLOCK;
+    const optionCount = hard ? HARD_OPTION_COUNT : OPTION_COUNT;
+    const { digits: chosen, answerIndex } = pickOptionDigits(optionCount);
 
     const options = chosen.map((digit) => ({
       id: crypto.randomBytes(9).toString('hex'),
@@ -643,6 +670,7 @@ export const CAPTCHA_CONSTANTS = {
   ISSUE_WINDOW_MS,
   ISSUE_LIMIT,
   OPTION_COUNT,
+  HARD_OPTION_COUNT,
   DIGIT_COUNT: DIGITS.length,
 };
 

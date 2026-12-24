@@ -11,7 +11,8 @@
  *   · 单独截一帧：满屏随机雪花，看不出任何内容。
  *
  * 交互：
- *   · 展示 3x3 共 9 张动态图，提示「请选出数字 X 的图」；
+ *   · 展示 3x3 共 9 张动态图（被封禁过后升为 4x4 共 16 张），
+ *     提示「请选出数字 X 的图」；
  *   · 选对 → 服务端签发 30 天免验证 Cookie，关闭弹窗进入应用；
  *   · 选错 → 直接换一组图，不向用户展示错误次数与封禁规则；
  *   · 被封禁时只展示剩余等待时间。
@@ -301,7 +302,10 @@ async function loadChallenge() {
     challengeShownAt = Date.now();
     // 服务端已给出完整提示，如「请选出数字 7 的图」
     promptEl.textContent = data.prompt || '请选择对应的图';
-    for (const opt of data.options || []) {
+    const options = data.options || [];
+    // 16 张图（封禁过后的困难模式）用 4 列网格，9 张图用 3 列
+    gridEl.classList.toggle('captcha-grid-hard', options.length > 9);
+    for (const opt of options) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'captcha-option';

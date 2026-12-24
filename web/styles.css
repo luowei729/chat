@@ -1681,6 +1681,12 @@ body.recording {
   gap: 8px;
 }
 
+/* 封禁过后的困难模式：4×4 共 16 张图 */
+.captcha-grid.captcha-grid-hard {
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
 .captcha-option {
   position: relative;
   display: block;

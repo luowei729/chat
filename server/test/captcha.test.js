@@ -4,7 +4,13 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { Captcha, CAPTCHA_CONSTANTS, COOKIE_NAME, DIGITS } from '../captcha.js';
+import {
+  Captcha,
+  CAPTCHA_CONSTANTS,
+  COOKIE_NAME,
+  DIGITS,
+  pickOptionDigits,
+} from '../captcha.js';
 
 const BASE = 1_700_000_000_000;
 
@@ -297,4 +303,78 @@ test('CAPTCHA_ENABLED=0 时全部放行', async () => {
   await cap.init();
   assert.equal(cap.isVerified(reqWithCookie('')), true);
   assert.equal(cap.statusFor(reqWithCookie('')).verified, true);
+});
+
+test('困难模式选项数字：16 张时答案唯一，其余从其它 9 个数字抽取', () => {
+  for (let round = 0; round < 20; round++) {
+    const { digits, answerIndex } = pickOptionDigits(CAPTCHA_CONSTANTS.HARD_OPTION_COUNT);
+    assert.equal(digits.length, 16);
+    const answer = digits[answerIndex];
+    // 答案数字在 16 张里只出现 1 次（只作为答案），保证答案唯一
+    const sameAsAnswer = digits.filter((d) => d.key === answer.key).length;
+    assert.equal(sameAsAnswer, 1);
+    // 其余 15 张都来自另外 9 个数字，不允许出现答案数字
+    for (let i = 0; i < digits.length; i++) {
+      if (i !== answerIndex) assert.notEqual(digits[i].key, answer.key);
+    }
+    // 干扰项允许重复（16 > 10），但种类不超过 9
+    const otherKinds = new Set(digits.filter((_, i) => i !== answerIndex).map((d) => d.key));
+    assert.ok(otherKinds.size <= 9 && otherKinds.size >= 1);
+  }
+});
+
+test('困难模式：被封禁过一次（fails>=2）后出题变为 16 张图（3 分钟与 10 分钟封禁后均是）', async () => {
+  const { cap, clock } = await makeCaptcha();
+  const ip = '9.9.9.7';
+
+  // 未犯错：9 张图
+  let ch = cap.createChallenge(ip);
+  assert.equal(ch.ok, true);
+  assert.equal(ch.options.length, 9);
+
+  // 错 1 次（不封禁）：仍是 9 张
+  let r = cap.verify(ip, ch.challengeId, 'wrong');
+  assert.equal(r.code, 'wrong');
+  ch = cap.createChallenge(ip);
+  assert.equal(ch.options.length, 9);
+
+  // 错第 2 次 → 封 3 分钟
+  r = cap.verify(ip, ch.challengeId, 'wrong');
+  assert.equal(r.code, 'blocked');
+  assert.equal(r.permanent, false);
+
+  // 3 分钟解封后：16 张图（4×4）
+  clock.now += 3 * 60 * 1000 + 1;
+  ch = cap.createChallenge(ip);
+  assert.equal(ch.ok, true);
+  assert.equal(ch.options.length, 16);
+  assert.equal(new Set(ch.options.map((o) => o.id)).size, 16);
+  assert.match(ch.prompt, /^请选出数字 \d 的图$/);
+  // 16 图同样不含数字语义字段
+  for (const o of ch.options) {
+    assert.equal(o.label, undefined);
+    assert.equal(o.digit, undefined);
+    assert.equal(o.key, undefined);
+  }
+  // 困难模式下答对同样可以解除封禁计数
+  const answer = answerOf(cap, ch.challengeId);
+  const ok = cap.verify(ip, ch.challengeId, answer);
+  assert.equal(ok.ok, true);
+  assert.equal(cap.entries.has(ip), false);
+
+  // 重新验证困难模式：再错 2 次 → 3 分钟 → 再错 1 次 → 10 分钟 → 解封后仍是 16 张图
+  ch = cap.createChallenge(ip);
+  assert.equal(ch.options.length, 9);
+  cap.verify(ip, ch.challengeId, 'wrong'); // 第 1 次
+  ch = cap.createChallenge(ip);
+  cap.verify(ip, ch.challengeId, 'wrong'); // 第 2 次 → 封 3 分钟
+  clock.now += 3 * 60 * 1000 + 1;
+  ch = cap.createChallenge(ip);
+  assert.equal(ch.options.length, 16);
+  r = cap.verify(ip, ch.challengeId, 'wrong'); // 第 3 次 → 封 10 分钟
+  assert.equal(r.code, 'blocked');
+  assert.equal(r.permanent, false);
+  clock.now += 10 * 60 * 1000 + 1;
+  ch = cap.createChallenge(ip);
+  assert.equal(ch.options.length, 16);
 });

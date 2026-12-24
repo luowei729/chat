@@ -193,6 +193,19 @@
 
 <div id="toast" class="toast" hidden></div>
 
+<!-- 人机验证（动态噪点防截图）：静态截图只有雪花噪点，动态画面才能看出形状 -->
+<div id="captcha-gate" class="captcha-gate" hidden>
+  <div class="captcha-card">
+    <h2 class="captcha-title">人机验证</h2>
+    <div id="captcha-prompt" class="captcha-prompt">正在加载…</div>
+    <div id="captcha-grid" class="captcha-grid" aria-live="polite"></div>
+    <div id="captcha-msg" class="captcha-msg" role="status"></div>
+    <div class="captcha-actions">
+      <button id="captcha-refresh" class="captcha-refresh" type="button" hidden>换一组</button>
+    </div>
+  </div>
+</div>
+
 <script type="module" src="/js/app.js"></script>
 </body>
 </html>

@@ -17,6 +17,7 @@
  */
 
 import { fetchConfig, mediaUrl, uploadFile } from './api.js';
+import { ensureCaptcha } from './captcha.js';
 import { VoiceClient } from './voice.js';
 import {
   $,
@@ -2116,6 +2117,16 @@ async function init() {
 
   bindEvents();
 
+  /**
+   * 人机验证放在最前面：
+   * 未通过前不加载配置、不决定界面、不连 WS（服务端 WS 也会拒绝），
+   * 避免未验证时提前展示入口或房间。
+   * 验证通过后（30 天 Cookie）直接进入 startApp。
+   */
+  await ensureCaptcha(startApp);
+}
+
+async function startApp() {
   try {
     const cfg = await fetchConfig();
     state.config = { ...state.config, ...cfg };

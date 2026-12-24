@@ -1,0 +1,549 @@
+/**
+ * ============================================================
+ * 动态噪点人机验证（防截图 / 防 OCR / 防脚本扒聊天记录）
+ * ------------------------------------------------------------
+ * 原理（类似「随机点运动图」）：
+ *   · 每张验证图每一帧都重新生成 50% 白点的随机雪花噪点；
+ *   · 物体形状区域的噪点是一块**固定不变的**噪声纹理（密度约 62%），
+ *     并随物体在画面中移动；
+ *   · 人眼连续观看时：
+ *       - 背景雪花不停闪烁；
+ *       - 物体区域是一块「不闪烁的雪花」在移动 → 形状轮廓浮现；
+ *   · 单独截任何一帧：整幅图都是随机噪点，看不到任何形状（截图/OCR 都失效）。
+ *
+ * 题目：随机抽 9 个数字（0-9，共 9 张图）下发给前端分别渲染，
+ *      提示用户选出指定「数字」的那一张（如「请选出数字 7 的动态图」）。
+ *      每个选项的图元坐标都做随机缩放/旋转/平移，每次生成都不一样；
+ *      下发给前端的只有抽象图元与随机 id，不含数字本身，避免脚本直接读答案。
+ *
+ * 惩罚（按 IP）：
+ *   · 连续错 1~2 次：仅提示；
+ *   · 第 3 次错：封禁 3 分钟；
+ *   · 之后每再错一次，封禁时长翻倍（6/12/24…分钟，上限 24 小时）；
+ *   · 验证通过后清零，并签发 30 天免验证 Cookie（HMAC 签名）。
+ * ============================================================
+ */
+
+import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+
+import { logger } from './logger.js';
+
+const log = logger('captcha');
+
+/* ------------------------------------------------------------------ */
+/* 常量                                                                */
+/* ------------------------------------------------------------------ */
+
+/** 挑战有效期：5 分钟，一次性使用 */
+const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+/** 内存中最多保留的挑战数，防抖刷 */
+const MAX_CHALLENGES = 5000;
+
+/** 免验证 Cookie 名称与有效期（30 天） */
+export const COOKIE_NAME = 'chat_cap';
+const COOKIE_MAX_AGE_SEC = 30 * 24 * 60 * 60;
+
+/** 连续错误达到该次数开始封禁 */
+const FAILS_PER_BLOCK = 3;
+/** 首次封禁时长（分钟）；之后每再错一次翻倍 */
+const BASE_BLOCK_MINUTES = 3;
+/** 封禁时长上限（分钟） */
+const MAX_BLOCK_MINUTES = 24 * 60;
+
+/** 选项数量（3x3 共 9 张动态图） */
+const OPTION_COUNT = 9;
+
+/* ------------------------------------------------------------------ */
+/* 数字笔画库（0-9）                                                    */
+/* ------------------------------------------------------------------ */
+/**
+ * 每个数字由若干「笔画」组成（归一化 0..1 坐标）：
+ *   { t:'stroke', w: 线宽, pts: [[x,y], ...] }
+ * 前端把笔画按线宽画到遮罩上，得到数字剪影。
+ *
+ * 为什么用数字而不是图形：
+ *   噪点动态图里数字笔画粗、轮廓确定性高，人眼扫一眼就能认；
+ *   图形轮廓细节多，在 50% 噪点覆盖下常常辨认不出。
+ *
+ * 坐标经 transformPrims 随机缩放/轻微旋转/平移后才下发。
+ */
+const DIGITS = [
+  {
+    key: '0',
+    label: '0',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.5, 0.14], [0.66, 0.19], [0.75, 0.33], [0.76, 0.5], [0.75, 0.67], [0.66, 0.81], [0.5, 0.86], [0.34, 0.81], [0.25, 0.67], [0.24, 0.5], [0.25, 0.33], [0.34, 0.19], [0.5, 0.14]] },
+    ],
+  },
+  {
+    key: '1',
+    label: '1',
+    prims: [
+      { t: 'stroke', w: 0.14, pts: [[0.34, 0.3], [0.52, 0.15], [0.52, 0.85]] },
+    ],
+  },
+  {
+    key: '2',
+    label: '2',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.24, 0.3], [0.33, 0.18], [0.5, 0.14], [0.67, 0.22], [0.71, 0.38], [0.6, 0.55], [0.25, 0.85], [0.77, 0.85]] },
+    ],
+  },
+  {
+    key: '3',
+    label: '3',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.25, 0.2], [0.42, 0.14], [0.62, 0.19], [0.69, 0.33], [0.58, 0.46], [0.43, 0.5], [0.57, 0.52], [0.71, 0.62], [0.73, 0.76], [0.59, 0.86], [0.4, 0.87], [0.25, 0.8]] },
+    ],
+  },
+  {
+    key: '4',
+    label: '4',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.67, 0.86], [0.67, 0.16], [0.22, 0.64], [0.79, 0.64]] },
+    ],
+  },
+  {
+    key: '5',
+    label: '5',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.72, 0.15], [0.32, 0.15], [0.28, 0.46], [0.44, 0.41], [0.63, 0.45], [0.75, 0.57], [0.75, 0.72], [0.62, 0.85], [0.43, 0.87], [0.26, 0.8]] },
+    ],
+  },
+  {
+    key: '6',
+    label: '6',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.68, 0.17], [0.5, 0.2], [0.34, 0.36], [0.25, 0.58], [0.27, 0.73], [0.39, 0.85], [0.52, 0.87], [0.67, 0.82], [0.75, 0.7], [0.71, 0.57], [0.59, 0.49], [0.45, 0.48], [0.33, 0.54], [0.27, 0.64]] },
+    ],
+  },
+  {
+    key: '7',
+    label: '7',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.23, 0.16], [0.77, 0.16], [0.6, 0.45], [0.46, 0.86]] },
+    ],
+  },
+  {
+    key: '8',
+    label: '8',
+    prims: [
+      { t: 'stroke', w: 0.12, pts: [[0.5, 0.14], [0.65, 0.2], [0.68, 0.34], [0.5, 0.46], [0.32, 0.35], [0.34, 0.2], [0.5, 0.14], [0.5, 0.46], [0.7, 0.54], [0.74, 0.72], [0.62, 0.85], [0.5, 0.87], [0.36, 0.85], [0.26, 0.72], [0.3, 0.54], [0.5, 0.46]] },
+    ],
+  },
+  {
+    key: '9',
+    label: '9',
+    prims: [
+      { t: 'stroke', w: 0.13, pts: [[0.34, 0.19], [0.5, 0.14], [0.67, 0.21], [0.74, 0.38], [0.67, 0.52], [0.52, 0.56], [0.37, 0.51], [0.29, 0.41]] },
+      { t: 'stroke', w: 0.13, pts: [[0.74, 0.42], [0.7, 0.68], [0.52, 0.87]] },
+    ],
+  },
+];
+
+/* ------------------------------------------------------------------ */
+/* 小工具                                                              */
+/* ------------------------------------------------------------------ */
+
+function randomBetween(min, max) {
+  return min + Math.random() * (max - min);
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
+ * 对图元做随机变换：缩放 / 轻微旋转 / 平移
+ * ------------------------------------------------------------
+ * 目的：同一数字每次生成的坐标都不同，脚本无法靠硬编码坐标识别。
+ * 不做水平镜像：2/3/4/5/6/7/9 镜像后不再是正常数字，人眼会认错。
+ */
+function transformPrims(prims) {
+  const scale = randomBetween(0.86, 1.02);
+  const angle = randomBetween(-0.16, 0.16);
+  const dx = randomBetween(-0.02, 0.02);
+  const dy = randomBetween(-0.02, 0.02);
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+
+  const mapPoint = (x, y) => {
+    const px = (x - 0.5) * scale;
+    const py = (y - 0.5) * scale;
+    return [
+      +(px * cos - py * sin + 0.5 + dx).toFixed(3),
+      +(px * sin + py * cos + 0.5 + dy).toFixed(3),
+    ];
+  };
+
+  return prims.map((p) => {
+    if (p.t === 'stroke') {
+      return { t: 'stroke', w: p.w, pts: p.pts.map(([x, y]) => mapPoint(x, y)) };
+    }
+    if (p.t === 'poly') {
+      return { t: 'poly', pts: p.pts.map(([x, y]) => mapPoint(x, y)) };
+    }
+    if (p.t === 'circle') {
+      const [cx, cy] = mapPoint(p.cx, p.cy);
+      return { t: 'circle', cx, cy, r: +(p.r * scale).toFixed(3) };
+    }
+    const [cx, cy] = mapPoint(p.cx, p.cy);
+    return {
+      t: 'ellipse',
+      cx,
+      cy,
+      rx: +(p.rx * scale).toFixed(3),
+      ry: +(p.ry * scale).toFixed(3),
+      rot: +(angle).toFixed(3),
+    };
+  });
+}
+
+/** 解析请求 Cookie */
+export function parseCookies(header) {
+  const out = {};
+  if (typeof header !== 'string' || !header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+/** 取真实客户端 IP（nginx 已设置 X-Forwarded-For / X-Real-IP） */
+export function clientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff) {
+    const first = xff.split(',')[0].trim();
+    if (first) return first.slice(0, 64);
+  }
+  const real = req.headers['x-real-ip'];
+  if (typeof real === 'string' && real.trim()) return real.trim().slice(0, 64);
+  const sock = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
+  return String(sock).slice(0, 64);
+}
+
+/* ------------------------------------------------------------------ */
+/* Captcha 主体                                                        */
+/* ------------------------------------------------------------------ */
+
+export class Captcha {
+  /**
+   * @param {object} opts
+   * @param {string} opts.dataDir 持久化目录（secret 与封禁状态）
+   * @param {() => number} [opts.now] 时钟（测试可注入）
+   * @param {boolean} [opts.enabled] 是否启用；false 时全部放行（测试用）
+   */
+  constructor({ dataDir, now, enabled } = {}) {
+    this.dataDir = dataDir || '/opt/chat-web/data';
+    this.secretFile = path.join(this.dataDir, 'captcha-secret');
+    this.stateFile = path.join(this.dataDir, 'captcha-state.json');
+    this.now = now || (() => Date.now());
+    this.enabled = enabled !== false;
+
+    this.secret = '';
+    /** @type {Map<string, {answerId: string, exp: number}>} */
+    this.challenges = new Map();
+    /** @type {Map<string, {fails: number, blockedUntil: number, updatedAt: number}>} */
+    this.entries = new Map();
+    this.saveTimer = null;
+  }
+
+  async init() {
+    await fsp.mkdir(this.dataDir, { recursive: true });
+    await this.loadSecret();
+    await this.loadState();
+    if (!this.enabled) log.warn('人机验证已关闭（CAPTCHA_ENABLED=0）');
+  }
+
+  async loadSecret() {
+    const envSecret = process.env.CAPTCHA_SECRET;
+    if (envSecret && envSecret.length >= 16) {
+      this.secret = envSecret;
+      return;
+    }
+    try {
+      const raw = (await fsp.readFile(this.secretFile, 'utf8')).trim();
+      if (raw.length >= 32) {
+        this.secret = raw;
+        return;
+      }
+    } catch {
+      /* 首次运行：下面生成 */
+    }
+    this.secret = crypto.randomBytes(32).toString('hex');
+    try {
+      await fsp.writeFile(this.secretFile, this.secret, { mode: 0o600 });
+    } catch (err) {
+      log.warn('保存验证码密钥失败，本次使用临时密钥', { err: String(err) });
+    }
+  }
+
+  async loadState() {
+    try {
+      const raw = await fsp.readFile(this.stateFile, 'utf8');
+      const data = JSON.parse(raw);
+      if (data && data.ips && typeof data.ips === 'object') {
+        for (const [ip, e] of Object.entries(data.ips)) {
+          if (!e || typeof e.fails !== 'number') continue;
+          this.entries.set(ip, {
+            fails: e.fails,
+            blockedUntil: typeof e.blockedUntil === 'number' ? e.blockedUntil : 0,
+            updatedAt: typeof e.updatedAt === 'number' ? e.updatedAt : 0,
+          });
+        }
+      }
+    } catch {
+      /* 没有状态文件属正常 */
+    }
+  }
+
+  saveStateSoon() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveState().catch(() => {});
+    }, 50);
+    this.saveTimer.unref?.();
+  }
+
+  async saveState() {
+    const now = this.now();
+    // 清理 7 天未更新且已无封禁的记录，防止文件无限增长
+    for (const [ip, e] of this.entries) {
+      if (now - e.updatedAt > 7 * 24 * 60 * 60 * 1000 && e.blockedUntil <= now) {
+        this.entries.delete(ip);
+      }
+    }
+    const tmp = `${this.stateFile}.tmp`;
+    try {
+      await fsp.writeFile(tmp, JSON.stringify({ ips: Object.fromEntries(this.entries) }), 'utf8');
+      await fsp.rename(tmp, this.stateFile);
+    } catch (err) {
+      log.warn('保存验证码状态失败', { err: String(err) });
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Cookie（30 天免验证）                                                */
+  /* ------------------------------------------------------------------ */
+
+  issueCookie(now = this.now()) {
+    const payload = Buffer.from(
+      JSON.stringify({ exp: now + COOKIE_MAX_AGE_SEC * 1000, v: 1 }),
+    ).toString('base64url');
+    const sig = crypto.createHmac('sha256', this.secret).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  verifyCookieValue(value) {
+    if (typeof value !== 'string' || !value.includes('.')) return false;
+    const dot = value.lastIndexOf('.');
+    const payload = value.slice(0, dot);
+    const sig = value.slice(dot + 1);
+    if (!payload || !sig) return false;
+    const expect = crypto.createHmac('sha256', this.secret).update(payload).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expect);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    try {
+      const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      return typeof data.exp === 'number' && data.exp > this.now();
+    } catch {
+      return false;
+    }
+  }
+
+  /** 当前请求是否已通过验证（有效 Cookie） */
+  isVerified(req) {
+    if (!this.enabled) return true;
+    const cookies = parseCookies(req.headers && req.headers.cookie);
+    return this.verifyCookieValue(cookies[COOKIE_NAME]);
+  }
+
+  /** 给响应加上 Set-Cookie（30 天） */
+  attachCookie(req, res, value) {
+    const proto = String((req.headers && req.headers['x-forwarded-proto']) || '')
+      .split(',')[0]
+      .trim();
+    const secure = proto === 'https' ? '; Secure' : '';
+    res.setHeader(
+      'Set-Cookie',
+      `${COOKIE_NAME}=${value}; Path=/; Max-Age=${COOKIE_MAX_AGE_SEC}; HttpOnly; SameSite=Lax${secure}`,
+    );
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 封禁状态                                                            */
+  /* ------------------------------------------------------------------ */
+
+  blockOf(ip, now = this.now()) {
+    const e = this.entries.get(ip);
+    if (!e) return { blocked: false, blockedUntil: 0, fails: 0 };
+    return {
+      blocked: e.blockedUntil > now,
+      blockedUntil: e.blockedUntil,
+      fails: e.fails,
+    };
+  }
+
+  registerFailure(ip, now = this.now()) {
+    const e = this.entries.get(ip) || { fails: 0, blockedUntil: 0, updatedAt: 0 };
+    e.fails += 1;
+    e.updatedAt = now;
+    let blocked = false;
+    if (e.fails >= FAILS_PER_BLOCK) {
+      // 第 3 次错误 → 3 分钟；之后每再错一次翻倍（6/12/24…分钟），封顶 24 小时
+      const minutes = Math.min(
+        MAX_BLOCK_MINUTES,
+        BASE_BLOCK_MINUTES * Math.pow(2, e.fails - FAILS_PER_BLOCK),
+      );
+      e.blockedUntil = now + minutes * 60 * 1000;
+      blocked = true;
+    }
+    this.entries.set(ip, e);
+    this.saveStateSoon();
+    return { blocked, fails: e.fails, blockedUntil: e.blockedUntil };
+  }
+
+  /** 综合状态：是否已验证 / 是否被封禁（给前端轮询与鉴权用） */
+  statusFor(req) {
+    if (!this.enabled) {
+      return {
+        verified: true,
+        blocked: false,
+        blockedUntil: 0,
+        retryAfterSeconds: 0,
+        fails: 0,
+        cookieDays: COOKIE_MAX_AGE_SEC / 86400,
+      };
+    }
+    const now = this.now();
+    const ip = clientIp(req);
+    const block = this.blockOf(ip, now);
+    const verified = !block.blocked && this.isVerified(req);
+    return {
+      verified,
+      blocked: block.blocked,
+      blockedUntil: block.blockedUntil,
+      retryAfterSeconds: block.blocked ? Math.ceil((block.blockedUntil - now) / 1000) : 0,
+      fails: block.fails,
+      cookieDays: COOKIE_MAX_AGE_SEC / 86400,
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 题目生成与验证                                                       */
+  /* ------------------------------------------------------------------ */
+
+  cleanupChallenges(now = this.now()) {
+    for (const [id, ch] of this.challenges) {
+      if (ch.exp <= now) this.challenges.delete(id);
+    }
+    // 极端情况下（大量请求）超出上限，删最旧的
+    while (this.challenges.size > MAX_CHALLENGES) {
+      const first = this.challenges.keys().next().value;
+      this.challenges.delete(first);
+    }
+  }
+
+  /**
+   * 生成一组验证题
+   * @returns {{ok:true,challengeId:string,prompt:string,options:Array,expiresInSeconds:number}|{ok:false,code:string,blockedUntil?:number}}
+   */
+  createChallenge(ip) {
+    const now = this.now();
+    this.cleanupChallenges(now);
+
+    const block = this.blockOf(ip, now);
+    if (block.blocked) {
+      return { ok: false, code: 'blocked', blockedUntil: block.blockedUntil };
+    }
+
+    const pool = DIGITS.slice();
+    shuffle(pool);
+    // 10 个数字里随机展示 9 张（3×3 网格），答案在已展示的 9 个之中
+    const chosen = pool.slice(0, OPTION_COUNT);
+    const answerIndex = Math.floor(Math.random() * OPTION_COUNT);
+
+    const options = chosen.map((digit) => ({
+      id: crypto.randomBytes(9).toString('hex'),
+      prims: transformPrims(digit.prims),
+      seed: crypto.randomInt(1, 0x7fffffff),
+      phase: +randomBetween(0, Math.PI * 2).toFixed(3),
+    }));
+
+    const challengeId = crypto.randomBytes(12).toString('hex');
+    this.challenges.set(challengeId, {
+      answerId: options[answerIndex].id,
+      exp: now + CHALLENGE_TTL_MS,
+    });
+
+    return {
+      ok: true,
+      challengeId,
+      // 提示只给目标数字，选项数据里不含数字本身（需视觉辨认）
+      prompt: `请选出数字 ${chosen[answerIndex].label} 的动态图`,
+      options,
+      expiresInSeconds: Math.floor(CHALLENGE_TTL_MS / 1000),
+    };
+  }
+
+  /**
+   * 校验答案
+   * @returns {{ok:true,cookie:string}|{ok:false,code:string,fails?:number,blockedUntil?:number,remainingBeforeBlock?:number}}
+   */
+  verify(ip, challengeId, answerId) {
+    const now = this.now();
+
+    const preBlock = this.blockOf(ip, now);
+    if (preBlock.blocked) {
+      return { ok: false, code: 'blocked', blockedUntil: preBlock.blockedUntil, fails: preBlock.fails };
+    }
+
+    const ch = typeof challengeId === 'string' ? this.challenges.get(challengeId) : null;
+    if (!ch || ch.exp <= now) {
+      this.challenges.delete(challengeId);
+      return { ok: false, code: 'expired' };
+    }
+    // 一次性：无论对错都作废
+    this.challenges.delete(challengeId);
+
+    if (typeof answerId === 'string' && answerId === ch.answerId) {
+      this.entries.delete(ip);
+      this.saveStateSoon();
+      return { ok: true, cookie: this.issueCookie(now) };
+    }
+
+    const fail = this.registerFailure(ip, now);
+    return {
+      ok: false,
+      code: fail.blocked ? 'blocked' : 'wrong',
+      fails: fail.fails,
+      blockedUntil: fail.blockedUntil,
+      remainingBeforeBlock: fail.blocked ? 0 : Math.max(0, FAILS_PER_BLOCK - fail.fails),
+    };
+  }
+}
+
+/** 导出给测试/前端参考的常量 */
+export const CAPTCHA_CONSTANTS = {
+  CHALLENGE_TTL_MS,
+  COOKIE_MAX_AGE_SEC,
+  FAILS_PER_BLOCK,
+  BASE_BLOCK_MINUTES,
+  MAX_BLOCK_MINUTES,
+  OPTION_COUNT,
+  DIGIT_COUNT: DIGITS.length,
+};
+
+export { DIGITS };

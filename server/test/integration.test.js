@@ -22,6 +22,8 @@ async function startServer() {
       MESSAGE_TTL_DAYS: '7',
       MAX_UPLOAD_MB: '5',
       SWEEP_INTERVAL_SECONDS: '9999',
+      // 本文件测试的是消息/语音/上传逻辑本身，人机验证由 captcha 测试单独覆盖
+      CAPTCHA_ENABLED: '0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

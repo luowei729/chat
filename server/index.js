@@ -23,6 +23,7 @@ import { pipeline } from 'node:stream/promises';
 import { config } from './config.js';
 import { Store } from './store.js';
 import { WsHub } from './ws-hub.js';
+import { Captcha, clientIp } from './captcha.js';
 import { logger } from './logger.js';
 import { resolveKind, magicMatches, sanitizeFileName, isSafeInlineMime, contentDisposition } from './mime.js';
 
@@ -38,6 +39,32 @@ function json(res, status, body) {
     'X-Content-Type-Options': 'nosniff',
   });
   res.end(text);
+}
+
+/** 读 JSON 请求体（限制大小，防止大包攻击） */
+function readJsonBody(req, limit = 16384) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('too_large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(new Error('bad_json'));
+      }
+    });
+    req.on('error', reject);
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -227,11 +254,65 @@ async function serveMedia(req, res, roomId, attachmentId, url, store) {
 /* ------------------------------------------------------------------ */
 
 const store = new Store(config);
+const captcha = new Captcha({
+  dataDir: config.dataDir,
+  enabled: process.env.CAPTCHA_ENABLED !== '0',
+});
 
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', 'http://localhost');
     const pathname = url.pathname;
+
+    /* ---------------- 人机验证（公开接口，但受封禁限制） ---------------- */
+    if (pathname === '/api/captcha/status' && req.method === 'GET') {
+      return json(res, 200, { ok: true, ...captcha.statusFor(req) });
+    }
+
+    if (pathname === '/api/captcha/challenge' && req.method === 'POST') {
+      req.resume();
+      const r = captcha.createChallenge(clientIp(req));
+      return json(res, r.ok ? 200 : 403, r);
+    }
+
+    if (pathname === '/api/captcha/verify' && req.method === 'POST') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return json(res, 400, { ok: false, code: 'bad_request' });
+      }
+      const r = captcha.verify(
+        clientIp(req),
+        String(body.challengeId || ''),
+        String(body.answerId || ''),
+      );
+      if (r.ok && r.cookie) {
+        captcha.attachCookie(req, res, r.cookie);
+        return json(res, 200, { ok: true });
+      }
+      return json(res, r.code === 'blocked' ? 403 : 400, r);
+    }
+
+    /* ---------------- 鉴权：其它 API 需已验证且未被封禁 ---------------- */
+    if (
+      pathname.startsWith('/api/') &&
+      pathname !== '/api/health' &&
+      pathname !== '/api/config'
+    ) {
+      const st = captcha.statusFor(req);
+      if (st.blocked) {
+        return json(res, 403, {
+          ok: false,
+          error: 'blocked',
+          blockedUntil: st.blockedUntil,
+          retryAfterSeconds: st.retryAfterSeconds,
+        });
+      }
+      if (!st.verified) {
+        return json(res, 401, { ok: false, error: 'captcha_required' });
+      }
+    }
 
     if (pathname === '/api/health' && req.method === 'GET') {
       const stats = store.stats();
@@ -272,11 +353,23 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const hub = new WsHub({ server, store, config });
+const hub = new WsHub({
+  server,
+  store,
+  config,
+  /** WS 同样要求通过人机验证且未被封禁，防止绕过页面直连 */
+  authorize: (req) => {
+    const st = captcha.statusFor(req);
+    if (st.blocked) return { ok: false, code: 'blocked' };
+    if (!st.verified) return { ok: false, code: 'captcha_required' };
+    return { ok: true };
+  },
+});
 
 let sweepTimer = null;
 
 async function start() {
+  await captcha.init();
   await store.init();
   server.listen(config.port, config.host, () => {
     log.info('服务已启动', {
@@ -286,6 +379,7 @@ async function start() {
       ttlDays: config.ttlDays,
       maxUploadMb: config.maxUploadMb,
       maxVoice: config.maxVoice,
+      captcha: captcha.enabled,
     });
   });
 

@@ -40,9 +40,11 @@ function cleanName(raw, maxLen) {
 }
 
 export class WsHub {
-  constructor({ server, store, config = defaultConfig }) {
+  constructor({ server, store, config = defaultConfig, authorize }) {
     this.store = store;
     this.config = config;
+    /** 连接授权回调（人机验证 / 封禁检查）：返回 {ok:true} 或 {ok:false,code} */
+    this.authorize = typeof authorize === 'function' ? authorize : () => ({ ok: true });
     /** @type {Map<string, {id:string, conns:Set<any>, voice:Map<number, any>}>} */
     this.rooms = new Map();
     this.nextConnId = 1;
@@ -102,6 +104,15 @@ export class WsHub {
 
     if (!this.config.roomIdPattern.test(roomId) || !this.config.deviceIdPattern.test(deviceId)) {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    // 人机验证 / 封禁拦截（防止绕过页面直接连 WS 拿聊天记录）
+    const auth = this.authorize(req);
+    if (!auth || !auth.ok) {
+      const line = auth && auth.code === 'blocked' ? '403 Forbidden' : '401 Unauthorized';
+      socket.write(`HTTP/1.1 ${line}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       socket.destroy();
       return;
     }

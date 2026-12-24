@@ -36,21 +36,34 @@ const log = logger('captcha');
 /* 常量                                                                */
 /* ------------------------------------------------------------------ */
 
-/** 挑战有效期：5 分钟，一次性使用 */
-const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+/** 挑战有效期：90 秒，一次性使用（缩短以限制抓图后离线分析的时间） */
+const CHALLENGE_TTL_MS = 90 * 1000;
 /** 内存中最多保留的挑战数，防抖刷 */
 const MAX_CHALLENGES = 5000;
+
+/** 人类解题最小耗时（ms）：从出题到提交更快则判为机器人 */
+const DEFAULT_MIN_SOLVE_MS = 900;
+/** 提交时必须存在的交互事件数（前端记录） */
+const MIN_INTERACTIONS = 1;
+/** 出题限频：每 IP 在窗口内最多出题次数 */
+const ISSUE_WINDOW_MS = 60 * 1000;
+const ISSUE_LIMIT = 6;
 
 /** 免验证 Cookie 名称与有效期（30 天） */
 export const COOKIE_NAME = 'chat_cap';
 const COOKIE_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 
-/** 连续错误达到该次数开始封禁 */
-const FAILS_PER_BLOCK = 3;
-/** 首次封禁时长（分钟）；之后每再错一次翻倍 */
-const BASE_BLOCK_MINUTES = 3;
-/** 封禁时长上限（分钟） */
-const MAX_BLOCK_MINUTES = 24 * 60;
+/**
+ * 阶梯封禁：
+ *   第 2 次错 → 封 3 分钟
+ *   解封后再错 1 次（第 3 次）→ 封 10 分钟
+ *   解封后再错 1 次（第 4 次）→ 永久封禁
+ */
+const BLOCK_MINUTES = [3, 10];
+/** 连续错到该次数开始封禁 */
+const FAILS_TO_FIRST_BLOCK = 2;
+/** 连续错到该次数永久封禁 */
+const FAILS_TO_PERMANENT = 4;
 
 /** 选项数量（3x3 共 9 张动态图） */
 const OPTION_COUNT = 9;
@@ -243,16 +256,24 @@ export class Captcha {
    * @param {() => number} [opts.now] 时钟（测试可注入）
    * @param {boolean} [opts.enabled] 是否启用；false 时全部放行（测试用）
    */
-  constructor({ dataDir, now, enabled } = {}) {
+  constructor({ dataDir, now, enabled, minSolveMs } = {}) {
     this.dataDir = dataDir || '/opt/chat-web/data';
     this.secretFile = path.join(this.dataDir, 'captcha-secret');
     this.stateFile = path.join(this.dataDir, 'captcha-state.json');
     this.now = now || (() => Date.now());
     this.enabled = enabled !== false;
+    this.minSolveMs =
+      minSolveMs !== undefined
+        ? minSolveMs
+        : Number(process.env.CAPTCHA_MIN_SOLVE_MS || DEFAULT_MIN_SOLVE_MS);
 
     this.secret = '';
-    /** @type {Map<string, {answerId: string, exp: number}>} */
+    /** @type {Map<string, {answerId: string, exp: number, createdAt: number}>} */
     this.challenges = new Map();
+    /** 每个 IP 当前有效的挑战 id（新题会作废旧题） @type {Map<string, string>} */
+    this.activeByIp = new Map();
+    /** 每个 IP 的出题时间戳，用于限频 @type {Map<string, number[]>} */
+    this.issueLog = new Map();
     /** @type {Map<string, {fails: number, blockedUntil: number, updatedAt: number}>} */
     this.entries = new Map();
     this.saveTimer = null;
@@ -297,6 +318,7 @@ export class Captcha {
           if (!e || typeof e.fails !== 'number') continue;
           this.entries.set(ip, {
             fails: e.fails,
+            permanent: e.permanent === true,
             blockedUntil: typeof e.blockedUntil === 'number' ? e.blockedUntil : 0,
             updatedAt: typeof e.updatedAt === 'number' ? e.updatedAt : 0,
           });
@@ -319,8 +341,9 @@ export class Captcha {
   async saveState() {
     const now = this.now();
     // 清理 7 天未更新且已无封禁的记录，防止文件无限增长
+    // 永久封禁的记录永不清理
     for (const [ip, e] of this.entries) {
-      if (now - e.updatedAt > 7 * 24 * 60 * 60 * 1000 && e.blockedUntil <= now) {
+      if (!e.permanent && now - e.updatedAt > 7 * 24 * 60 * 60 * 1000 && e.blockedUntil <= now) {
         this.entries.delete(ip);
       }
     }
@@ -388,31 +411,39 @@ export class Captcha {
 
   blockOf(ip, now = this.now()) {
     const e = this.entries.get(ip);
-    if (!e) return { blocked: false, blockedUntil: 0, fails: 0 };
+    if (!e) return { blocked: false, permanent: false, blockedUntil: 0, fails: 0 };
     return {
-      blocked: e.blockedUntil > now,
+      blocked: !!e.permanent || e.blockedUntil > now,
+      permanent: !!e.permanent,
       blockedUntil: e.blockedUntil,
       fails: e.fails,
     };
   }
 
   registerFailure(ip, now = this.now()) {
-    const e = this.entries.get(ip) || { fails: 0, blockedUntil: 0, updatedAt: 0 };
-    e.fails += 1;
-    e.updatedAt = now;
-    let blocked = false;
-    if (e.fails >= FAILS_PER_BLOCK) {
-      // 第 3 次错误 → 3 分钟；之后每再错一次翻倍（6/12/24…分钟），封顶 24 小时
-      const minutes = Math.min(
-        MAX_BLOCK_MINUTES,
-        BASE_BLOCK_MINUTES * Math.pow(2, e.fails - FAILS_PER_BLOCK),
-      );
-      e.blockedUntil = now + minutes * 60 * 1000;
-      blocked = true;
+    const e = this.entries.get(ip) || { fails: 0, blockedUntil: 0, permanent: false, updatedAt: 0 };
+    if (!e.permanent) {
+      e.fails += 1;
+      e.updatedAt = now;
+      if (e.fails >= FAILS_TO_PERMANENT) {
+        // 解封后第 3 次错（总第 4 次）→ 永久封禁
+        e.permanent = true;
+        e.blockedUntil = 0;
+      } else if (e.fails >= FAILS_TO_FIRST_BLOCK) {
+        // 第 2 次错 → 3 分钟；解封后第 2 次错（总第 3 次）→ 10 分钟
+        const stage = Math.min(e.fails - FAILS_TO_FIRST_BLOCK, BLOCK_MINUTES.length - 1);
+        e.blockedUntil = now + BLOCK_MINUTES[stage] * 60 * 1000;
+      }
     }
     this.entries.set(ip, e);
     this.saveStateSoon();
-    return { blocked, fails: e.fails, blockedUntil: e.blockedUntil };
+    const blocked = !!e.permanent || e.blockedUntil > now;
+    return {
+      blocked,
+      permanent: !!e.permanent,
+      fails: e.fails,
+      blockedUntil: e.blockedUntil,
+    };
   }
 
   /** 综合状态：是否已验证 / 是否被封禁（给前端轮询与鉴权用） */
@@ -434,8 +465,10 @@ export class Captcha {
     return {
       verified,
       blocked: block.blocked,
+      permanent: block.permanent,
       blockedUntil: block.blockedUntil,
-      retryAfterSeconds: block.blocked ? Math.ceil((block.blockedUntil - now) / 1000) : 0,
+      retryAfterSeconds:
+        block.blocked && !block.permanent ? Math.ceil((block.blockedUntil - now) / 1000) : 0,
       fails: block.fails,
       cookieDays: COOKIE_MAX_AGE_SEC / 86400,
     };
@@ -447,12 +480,23 @@ export class Captcha {
 
   cleanupChallenges(now = this.now()) {
     for (const [id, ch] of this.challenges) {
-      if (ch.exp <= now) this.challenges.delete(id);
+      if (ch.exp <= now) {
+        this.challenges.delete(id);
+        if (this.activeByIp.get(ch.ip) === id) this.activeByIp.delete(ch.ip);
+      }
     }
     // 极端情况下（大量请求）超出上限，删最旧的
     while (this.challenges.size > MAX_CHALLENGES) {
       const first = this.challenges.keys().next().value;
+      const ch = this.challenges.get(first);
       this.challenges.delete(first);
+      if (ch && this.activeByIp.get(ch.ip) === first) this.activeByIp.delete(ch.ip);
+    }
+    // 清理出题限频记录
+    for (const [ip, ts] of this.issueLog) {
+      const kept = ts.filter((t) => now - t < ISSUE_WINDOW_MS);
+      if (kept.length === 0) this.issueLog.delete(ip);
+      else if (kept.length !== ts.length) this.issueLog.set(ip, kept);
     }
   }
 
@@ -466,8 +510,28 @@ export class Captcha {
 
     const block = this.blockOf(ip, now);
     if (block.blocked) {
-      return { ok: false, code: 'blocked', blockedUntil: block.blockedUntil };
+      return {
+        ok: false,
+        code: 'blocked',
+        permanent: block.permanent,
+        blockedUntil: block.blockedUntil,
+      };
     }
+
+    // 出题限频：限制脚本高频抓图采样
+    const log = this.issueLog.get(ip) || [];
+    const recent = log.filter((t) => now - t < ISSUE_WINDOW_MS);
+    if (recent.length >= ISSUE_LIMIT) {
+      this.issueLog.set(ip, recent);
+      return { ok: false, code: 'rate_limited', retryAfterSeconds: 30 };
+    }
+    recent.push(now);
+    this.issueLog.set(ip, recent);
+
+    // 单 IP 只保留一个有效挑战：新题立刻作废旧题，
+    // 防止批量抓取很多题后离线挑选最容易分析的
+    const oldId = this.activeByIp.get(ip);
+    if (oldId) this.challenges.delete(oldId);
 
     const pool = DIGITS.slice();
     shuffle(pool);
@@ -484,9 +548,12 @@ export class Captcha {
 
     const challengeId = crypto.randomBytes(12).toString('hex');
     this.challenges.set(challengeId, {
+      ip,
       answerId: options[answerIndex].id,
       exp: now + CHALLENGE_TTL_MS,
+      createdAt: now,
     });
+    this.activeByIp.set(ip, challengeId);
 
     return {
       ok: true,
@@ -500,14 +567,24 @@ export class Captcha {
 
   /**
    * 校验答案
+   * @param {string} ip
+   * @param {string} challengeId
+   * @param {string} answerId
+   * @param {{interactions?: number, elapsedMs?: number}} [meta] 前端上报的人类交互信息
    * @returns {{ok:true,cookie:string}|{ok:false,code:string,fails?:number,blockedUntil?:number,remainingBeforeBlock?:number}}
    */
-  verify(ip, challengeId, answerId) {
+  verify(ip, challengeId, answerId, meta = {}) {
     const now = this.now();
 
     const preBlock = this.blockOf(ip, now);
     if (preBlock.blocked) {
-      return { ok: false, code: 'blocked', blockedUntil: preBlock.blockedUntil, fails: preBlock.fails };
+      return {
+        ok: false,
+        code: 'blocked',
+        permanent: preBlock.permanent,
+        blockedUntil: preBlock.blockedUntil,
+        fails: preBlock.fails,
+      };
     }
 
     const ch = typeof challengeId === 'string' ? this.challenges.get(challengeId) : null;
@@ -515,8 +592,26 @@ export class Captcha {
       this.challenges.delete(challengeId);
       return { ok: false, code: 'expired' };
     }
+
+    /**
+     * 反自动化门槛（仅当 minSolveMs > 0 时启用，测试可关）：
+     *   1. 从出题到提交太快的 → 判为机器人（不消耗挑战，但拒绝通过）；
+     *   2. 提交没有人类交互事件（点击/触摸/指针）→ 纯 HTTP 抓图脚本典型特征。
+     * 这两项不能阻止有决心的攻击者伪造，但会拦住直接调接口的批量脚本。
+     */
+    if (this.minSolveMs > 0) {
+      if (now - ch.createdAt < this.minSolveMs) {
+        return { ok: false, code: 'too_fast', retryAfterMs: this.minSolveMs };
+      }
+      const interactions = Number(meta && meta.interactions);
+      if (!Number.isFinite(interactions) || interactions < MIN_INTERACTIONS) {
+        return { ok: false, code: 'no_interaction' };
+      }
+    }
+
     // 一次性：无论对错都作废
     this.challenges.delete(challengeId);
+    if (this.activeByIp.get(ip) === challengeId) this.activeByIp.delete(ip);
 
     if (typeof answerId === 'string' && answerId === ch.answerId) {
       this.entries.delete(ip);
@@ -529,8 +624,11 @@ export class Captcha {
       ok: false,
       code: fail.blocked ? 'blocked' : 'wrong',
       fails: fail.fails,
+      permanent: fail.permanent,
       blockedUntil: fail.blockedUntil,
-      remainingBeforeBlock: fail.blocked ? 0 : Math.max(0, FAILS_PER_BLOCK - fail.fails),
+      remainingBeforeBlock: fail.blocked
+        ? 0
+        : Math.max(0, FAILS_TO_FIRST_BLOCK - fail.fails),
     };
   }
 }
@@ -539,9 +637,11 @@ export class Captcha {
 export const CAPTCHA_CONSTANTS = {
   CHALLENGE_TTL_MS,
   COOKIE_MAX_AGE_SEC,
-  FAILS_PER_BLOCK,
-  BASE_BLOCK_MINUTES,
-  MAX_BLOCK_MINUTES,
+  BLOCK_MINUTES,
+  FAILS_TO_FIRST_BLOCK,
+  FAILS_TO_PERMANENT,
+  ISSUE_WINDOW_MS,
+  ISSUE_LIMIT,
   OPTION_COUNT,
   DIGIT_COUNT: DIGITS.length,
 };

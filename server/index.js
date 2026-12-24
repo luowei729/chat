@@ -286,6 +286,8 @@ const server = http.createServer(async (req, res) => {
         clientIp(req),
         String(body.challengeId || ''),
         String(body.answerId || ''),
+        // 反自动化：前端记录的交互次数（点击/触摸/按键），纯 HTTP 脚本拿不到
+        { interactions: Number(body.interactions) },
       );
       if (r.ok && r.cookie) {
         captcha.attachCookie(req, res, r.cookie);

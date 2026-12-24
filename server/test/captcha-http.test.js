@@ -24,6 +24,8 @@ async function startServer() {
       SWEEP_INTERVAL_SECONDS: '9999',
       CAPTCHA_ENABLED: '1',
       CAPTCHA_SECRET: 'test-secret-for-captcha-http-suite-123456',
+      // 把人类时延门槛降到 150ms，测试需要等这么一会儿再提交
+      CAPTCHA_MIN_SOLVE_MS: '150',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -60,6 +62,8 @@ async function startServer() {
     },
   };
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function tryWs(port) {
   return new Promise((resolve) => {
@@ -113,11 +117,30 @@ test('未通过验证时：API 与 WS 均被拒绝，challenge 可用', async ()
     assert.equal(ch.options.length, 9);
     assert.match(ch.prompt, /请选出数字 \d 的动态图/);
 
-    // 5) 错误答案：wrong
+    // 5) 立即提交（过快）→ too_fast，不消耗挑战、不计入错误次数
+    const fast = await fetch(`${srv.base}/api/captcha/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challengeId: ch.challengeId, answerId: 'x', interactions: 3 }),
+    });
+    const fastBody = await fast.json();
+    assert.equal(fastBody.code, 'too_fast');
+
+    // 6) 无交互提交（纯脚本）→ no_interaction
+    await sleep(200);
+    const noInter = await fetch(`${srv.base}/api/captcha/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challengeId: ch.challengeId, answerId: 'x' }),
+    });
+    const noInterBody = await noInter.json();
+    assert.equal(noInterBody.code, 'no_interaction');
+
+    // 7) 带交互且等够时间后提交错误答案：wrong
     const bad = await fetch(`${srv.base}/api/captcha/verify`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ challengeId: ch.challengeId, answerId: 'not-the-answer' }),
+      body: JSON.stringify({ challengeId: ch.challengeId, answerId: 'not-the-answer', interactions: 2 }),
     });
     assert.equal(bad.status, 400);
     const badBody = await bad.json();
@@ -129,51 +152,46 @@ test('未通过验证时：API 与 WS 均被拒绝，challenge 可用', async ()
   }
 });
 
-test('连续 3 次错误触发封禁：challenge 返回 403 blocked', async () => {
+test('阶梯封禁：错 2 次 → 封 3 分钟（403 blocked）', async () => {
   const srv = await startServer();
   try {
-    for (let i = 1; i <= 3; i++) {
+    const xff = { 'x-forwarded-for': '198.51.100.77' };
+    for (let i = 1; i <= 2; i++) {
       const ch = await (
-        await fetch(`${srv.base}/api/captcha/challenge`, {
-          method: 'POST',
-          headers: { 'x-forwarded-for': '198.51.100.77' },
-        })
+        await fetch(`${srv.base}/api/captcha/challenge`, { method: 'POST', headers: xff })
       ).json();
       assert.equal(ch.ok, true);
+      await sleep(200);
       const res = await fetch(`${srv.base}/api/captcha/verify`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-forwarded-for': '198.51.100.77',
-        },
-        body: JSON.stringify({ challengeId: ch.challengeId, answerId: 'wrong' }),
+        headers: { 'content-type': 'application/json', ...xff },
+        body: JSON.stringify({ challengeId: ch.challengeId, answerId: 'wrong', interactions: 1 }),
       });
       const body = await res.json();
-      if (i < 3) {
+      if (i < 2) {
         assert.equal(body.code, 'wrong');
       } else {
         assert.equal(res.status, 403);
         assert.equal(body.code, 'blocked');
-        assert.ok(body.blockedUntil > Date.now());
+        assert.equal(body.permanent, false);
+        assert.ok(body.blockedUntil > Date.now() + 2 * 60 * 1000);
       }
     }
 
     // 封禁期间：challenge 403 blocked，status 显示 blocked
     const chRes = await fetch(`${srv.base}/api/captcha/challenge`, {
       method: 'POST',
-      headers: { 'x-forwarded-for': '198.51.100.77' },
+      headers: xff,
     });
     assert.equal(chRes.status, 403);
     const chBody = await chRes.json();
     assert.equal(chBody.code, 'blocked');
 
     const st = await (
-      await fetch(`${srv.base}/api/captcha/status`, {
-        headers: { 'x-forwarded-for': '198.51.100.77' },
-      })
+      await fetch(`${srv.base}/api/captcha/status`, { headers: xff })
     ).json();
     assert.equal(st.blocked, true);
-    assert.ok(st.retryAfterSeconds > 0);
+    assert.ok(st.retryAfterSeconds > 0 && st.retryAfterSeconds <= 180);
   } finally {
     await srv.stop();
   }

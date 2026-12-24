@@ -102,8 +102,10 @@ function renderMask(prims) {
 /**
  * 启动一个选项的动态噪点动画
  * @returns {{stop: () => void}}
+ *
+ * 导出用于测试（验证静态帧无密度差、时序帧差能还原数字）。
  */
-function startNoiseAnimation(canvas, option) {
+export function startNoiseAnimation(canvas, option) {
   canvas.width = GW;
   canvas.height = GH;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -112,20 +114,26 @@ function startNoiseAnimation(canvas, option) {
   /**
    * 固定在**屏幕坐标**上的纹理（不随帧变化，也不随物体移动）
    * ------------------------------------------------------------
-   * 关键点：不能把固定纹理绑定到物体局部坐标！
-   * 那样物体移动时，屏幕同一像素会在每帧取到不同的局部纹理值，
-   * 物体区域仍然在「闪」，人眼就看不到形状（只剩 62% vs 50% 的弱密度差）。
+   * 关键点一：不能把固定纹理绑定到物体局部坐标
+   *   那样物体移动时，屏幕同一像素会在每帧取到不同的局部纹理值，
+   *   物体区域仍然在「闪」，人眼就看不到形状。
+   *
+   * 关键点二：固定纹理的**白点密度必须与背景完全相同（50%）**
+   *   之前用 62% 密度，单张静态截图里物体区域平均更亮，
+   *   数字轮廓就直接显出来了（静态可识别 = 验证失效）。
+   *   密度一致后，单帧里物体区域与背景都是 50% 随机噪点，
+   *   统计上无法区分；只有连续观看多帧时，
+   *   背景每帧重新随机（在闪）、物体区域始终不变（不闪），
+   *   人眼的时间积分才能把形状「滤」出来。
    *
    * 正确做法：整张画布有一层不动的纹理 fixed[y*GW+x]：
    *   · 物体遮罩覆盖处 → 取这层不动纹理（不闪）；
    *   · 遮罩之外 → 每帧重新随机 0/255（背景在闪）。
-   * 人眼连续观看时，闪烁背景中那块「不闪的雪花」就是移动的物体，
-   * 形状轮廓因此浮现；单帧截图里两者都是噪点，看不出内容。
    */
   const prng = mulberry32(Number(option.seed) || 1);
   const fixed = new Uint8Array(GW * GH);
   for (let i = 0; i < fixed.length; i++) {
-    fixed[i] = prng() < 0.62 ? 255 : 0;
+    fixed[i] = prng() < 0.5 ? 255 : 0;
   }
 
   const img = ctx.createImageData(GW, GH);
@@ -208,6 +216,10 @@ let submitting = false;
 let blockedUntil = 0;
 let blockTimer = null;
 let passedCallback = null;
+/** 本轮验证中用户产生的交互次数（点击/触摸/按键），随提交上报给服务端 */
+let interactionCount = 0;
+/** 当前这组图加载完成的时间（用于排查过快提交） */
+let challengeShownAt = 0;
 
 function stopAnimations() {
   for (const a of animations) {
@@ -244,11 +256,18 @@ function renderBlockedCountdown() {
 
 function showBlocked(data) {
   stopAnimations();
+  stopBlockTimer();
   gridEl.textContent = '';
   refreshBtn.hidden = true;
-  promptEl.textContent = '暂时无法验证';
-  blockedUntil = Number(data.blockedUntil) || Date.now();
   msgEl.classList.add('blocked');
+  // 永久封禁：没有倒计时，也不给重试入口
+  if (data && data.permanent) {
+    promptEl.textContent = '访问已被禁止';
+    msgEl.textContent = '';
+    return;
+  }
+  promptEl.textContent = '暂时无法验证';
+  blockedUntil = Number(data && data.blockedUntil) || Date.now();
   renderBlockedCountdown();
   if (!blockTimer && blockedUntil > Date.now()) {
     blockTimer = setInterval(renderBlockedCountdown, 1000);
@@ -279,6 +298,7 @@ async function loadChallenge() {
 
   if (data && data.ok) {
     currentChallengeId = data.challengeId;
+    challengeShownAt = Date.now();
     // 服务端已给出完整提示，如「请选出数字 7 的动态图」
     promptEl.textContent = data.prompt || '请选择对应的动态图';
     for (const opt of data.options || []) {
@@ -300,6 +320,12 @@ async function loadChallenge() {
     showBlocked(data);
     return;
   }
+  if (data && data.code === 'rate_limited') {
+    promptEl.textContent = '操作过于频繁';
+    msgEl.textContent = '请稍后再试';
+    refreshBtn.hidden = false;
+    return;
+  }
   promptEl.textContent = '加载失败';
   msgEl.textContent = '点击「换一组」重试';
   refreshBtn.hidden = false;
@@ -307,14 +333,25 @@ async function loadChallenge() {
 
 async function submitAnswer(answerId) {
   if (submitting || !currentChallengeId) return;
+  // 刚加载完图就点（< 0.8 秒）：人不可能看清，本地拦一下，避免无谓的服务端拒绝
+  if (challengeShownAt && Date.now() - challengeShownAt < 800) {
+    msgEl.textContent = '请看清后再选择';
+    return;
+  }
   submitting = true;
   msgEl.textContent = '';
+  // 本次提交属于一次人类交互（点击选项）
+  interactionCount += 1;
   try {
     const res = await fetch('/api/captcha/verify', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ challengeId: currentChallengeId, answerId }),
+      body: JSON.stringify({
+        challengeId: currentChallengeId,
+        answerId,
+        interactions: interactionCount,
+      }),
     });
     const data = await res.json().catch(() => null);
 
@@ -334,8 +371,16 @@ async function submitAnswer(answerId) {
       return;
     }
 
-    // 选错 / 过期：直接换一组图，不展示错误次数与封禁规则
+    if (data && data.code === 'rate_limited') {
+      msgEl.textContent = '操作过于频繁，请稍后再试';
+      return;
+    }
+
+    // 选错 / 过期 / 过快 / 无交互：直接换一组图，不展示错误次数与封禁规则
     await loadChallenge();
+    if (data && (data.code === 'too_fast' || data.code === 'no_interaction')) {
+      msgEl.textContent = '请看清后再选择';
+    }
   } catch {
     msgEl.textContent = '网络错误，请重试';
   } finally {
@@ -362,6 +407,17 @@ export async function ensureCaptcha(onPassed) {
     loadChallenge().catch(() => {});
   };
   refreshBtn.addEventListener('click', onRefresh);
+
+  /**
+   * 记录用户在验证弹窗上的真实交互（点击/触摸/按键）
+   * 提交时随答案一起上报，服务端据此拦下纯 HTTP 抓图脚本。
+   */
+  const bumpInteraction = () => {
+    if (gateEl && !gateEl.hidden) interactionCount += 1;
+  };
+  gateEl.addEventListener('pointerdown', bumpInteraction, { passive: true });
+  gateEl.addEventListener('touchstart', bumpInteraction, { passive: true });
+  gateEl.addEventListener('keydown', bumpInteraction);
 
   let status = null;
   try {

@@ -11,7 +11,7 @@
  *   · 单独截一帧：满屏随机雪花，看不出任何内容。
  *
  * 交互：
- *   · 展示 3x3 共 9 张动态图，提示「请选出数字 X 的动态图」；
+ *   · 展示 3x3 共 9 张动态图，提示「请选出数字 X 的图」；
  *   · 选对 → 服务端签发 30 天免验证 Cookie，关闭弹窗进入应用；
  *   · 选错 → 直接换一组图，不向用户展示错误次数与封禁规则；
  *   · 被封禁时只展示剩余等待时间。
@@ -299,8 +299,8 @@ async function loadChallenge() {
   if (data && data.ok) {
     currentChallengeId = data.challengeId;
     challengeShownAt = Date.now();
-    // 服务端已给出完整提示，如「请选出数字 7 的动态图」
-    promptEl.textContent = data.prompt || '请选择对应的动态图';
+    // 服务端已给出完整提示，如「请选出数字 7 的图」
+    promptEl.textContent = data.prompt || '请选择对应的图';
     for (const opt of data.options || []) {
       const btn = document.createElement('button');
       btn.type = 'button';

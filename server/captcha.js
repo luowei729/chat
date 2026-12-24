@@ -12,7 +12,7 @@
  *   · 单独截任何一帧：整幅图都是随机噪点，看不到任何形状（截图/OCR 都失效）。
  *
  * 题目：随机抽 9 个数字（0-9，共 9 张图）下发给前端分别渲染，
- *      提示用户选出指定「数字」的那一张（如「请选出数字 7 的动态图」）。
+ *      提示用户选出指定「数字」的那一张（如「请选出数字 7 的图」）。
  *      每个选项的图元坐标都做随机缩放/旋转/平移，每次生成都不一样；
  *      下发给前端的只有抽象图元与随机 id，不含数字本身，避免脚本直接读答案。
  *
@@ -559,7 +559,7 @@ export class Captcha {
       ok: true,
       challengeId,
       // 提示只给目标数字，选项数据里不含数字本身（需视觉辨认）
-      prompt: `请选出数字 ${chosen[answerIndex].label} 的动态图`,
+      prompt: `请选出数字 ${chosen[answerIndex].label} 的图`,
       options,
       expiresInSeconds: Math.floor(CHALLENGE_TTL_MS / 1000),
     };

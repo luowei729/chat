@@ -60,7 +60,7 @@ test('挑战生成：9 个选项、不含数字字段、选项 id 唯一、提�
   const r = cap.createChallenge('1.1.1.1');
   assert.equal(r.ok, true);
   assert.equal(r.options.length, 9);
-  assert.match(r.prompt, /^请选出数字 \d 的动态图$/);
+  assert.match(r.prompt, /^请选出数字 \d 的图$/);
   const ids = new Set(r.options.map((o) => o.id));
   assert.equal(ids.size, 9);
   // 下发给前端的数据不能带数字语义名称，否则脚本直接对号入座

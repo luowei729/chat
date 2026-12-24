@@ -115,7 +115,7 @@ test('未通过验证时：API 与 WS 均被拒绝，challenge 可用', async ()
     const ch = await chRes.json();
     assert.equal(ch.ok, true);
     assert.equal(ch.options.length, 9);
-    assert.match(ch.prompt, /请选出数字 \d 的动态图/);
+    assert.match(ch.prompt, /请选出数字 \d 的图/);
 
     // 5) 立即提交（过快）→ too_fast，不消耗挑战、不计入错误次数
     const fast = await fetch(`${srv.base}/api/captcha/verify`, {
